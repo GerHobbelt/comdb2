@@ -29,6 +29,7 @@
 #include "fdb_fend.h"
 #include "sqlquery.pb-c.h"
 #include "newsql.h"
+#include "cheapstack.h"
 
 void free_original_normalized_sql(struct sqlclntstate *);
 
@@ -2563,6 +2564,13 @@ static int newsql_free_authdata(struct sqlclntstate *clnt)
     return 0;
 }
 
+void *newsql_get_identity(struct sqlclntstate *clnt)
+{
+    // latch the identity in clnt, if not there already
+    newsql_get_authdata(clnt);
+    return clnt->externalAuthUser;
+}
+
 void newsql_setup_clnt(struct sqlclntstate *clnt)
 {
     struct newsql_appdata *appdata = clnt->appdata;
@@ -2936,6 +2944,46 @@ void dump_response(const CDB2SQLRESPONSE *r) {
         dump(depth, "sqlite_row: ");
         dump_value(0, &r->sqlite_row);
     }
+    depth--;
+    dump(depth, "}\n");
+}
+
+void dump_flags(int depth, int n_flags, CDB2FLAG **flag)
+{
+    for (int i = 0; i < n_flags; i++) {
+        dump(0, "%d=%d ", flag[i]->option, flag[i]->value);
+    }
+    dump(0, "\n");
+}
+
+void dump_bindvars(int depth, const CDB2SQLQUERY *q)
+{
+    dump(depth, "... # TODO");
+}
+
+void dump_request(const CDB2SQLQUERY *q)
+{
+    comdb2_linux_cheap_stack_trace();
+    int depth = 0;
+    dump(depth, "CDB2SQLQUERY: {\n");
+    depth++;
+    dump(depth, "dbname=\"%s\"\n", q->dbname);
+    dump(depth, "sql_query=\"%s\"\n", q->sql_query);
+    dump(depth, "flag=");
+    dump_flags(depth, q->n_flag, q->flag);
+
+    dump(depth, "little_endian=%d\n", q->little_endian);
+    dump(depth, "bindvars: {");
+    if (q->n_bindvars == 0)
+        dump(0, "}\n");
+    else {
+        depth++;
+        dump_bindvars(depth, q);
+        depth--;
+        dump(depth, "}\n");
+    }
+    dump(depth, "is_tagged=%d (has %d)\n", q->is_tagged, q->has_is_tagged);
+    dump(depth, "identity=%s\n", q->identity ? q->identity->principal : NULL);
     depth--;
     dump(depth, "}\n");
 }

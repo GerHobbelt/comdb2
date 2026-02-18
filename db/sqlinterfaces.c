@@ -41,6 +41,7 @@
 #include <sbuf2.h>
 #include <bdb_api.h>
 #include <bdb_int.h>
+#include <bdbglue.h>
 
 #include "comdb2.h"
 #include "types.h"
@@ -183,6 +184,7 @@ int gbl_dump_history_on_too_many_verify_errors = 0;
 int gbl_thdpool_queue_only = 0;
 int gbl_random_sql_work_delayed = 0;
 int gbl_random_sql_work_rejected = 0;
+int gbl_sleep_5s_after_caching_table_versions = 0;
 
 int gbl_eventlog_fullhintsql = 1;
 
@@ -1014,6 +1016,7 @@ int sqlite3_open_serial(const char *filename, sqlite3 **ppDb,
     int rc = sqlite3_open(filename, ppDb, thd);
     if (rc == SQLITE_OK && thd != NULL) {
         comdb2_setup_authorizer_for_sqlite(*ppDb, &thd->authState, 1);
+        plugin_run_systable_hooks(*ppDb);
     }
     if (serial)
         Pthread_mutex_unlock(&open_serial_lock);
@@ -1706,6 +1709,86 @@ static void reqlog_setup_begin_commit_rollback(struct sqlthdstate *thd, struct s
     log_queue_time(thd->logger, clnt);
 }
 
+int cache_table_versions(struct sqlclntstate *clnt)
+{
+    if (clnt->dbtran.table_version_cache) {
+        bdb_free_table_version_cache(clnt->dbtran.table_version_cache);
+        clnt->dbtran.table_version_cache = NULL;
+    }
+
+    int rc = bdb_init_table_version_cache(&clnt->dbtran.table_version_cache);
+    if (rc) {
+        logmsg(LOGMSG_ERROR, "%s failed initialize table verison cache rc=%d\n", __func__, rc);
+        return rc;
+    }
+
+    int bdberr;
+    rc = bdb_osql_cache_table_versions(thedb->bdb_env, clnt->dbtran.table_version_cache, &bdberr);
+    if (rc) {
+        logmsg(LOGMSG_ERROR, "%s failed to cache table versions rc=%d bdberr=%d\n", __func__, rc, bdberr);
+        return rc;
+    }
+
+    return 0;
+}
+
+static int populate_modsnap_state(struct sqlclntstate *clnt)
+{
+    assert_no_schema_lk();
+
+    int rc = 0;
+    struct dbtable *db = &thedb->static_table;
+    assert(db->handle);
+
+    bdb_state_type *const bdb_state = thedb->bdb_env;
+    BDB_READLOCK(__func__);
+    rdlock_schema_lk();
+
+    if (clnt->is_hasql_retry) {
+        get_snapshot(clnt, (int *)&clnt->modsnap_start_lsn_file, (int *)&clnt->modsnap_start_lsn_offset);
+    }
+
+    rc = bdb_get_modsnap_start_state(db->handle, thedb->bdb_attr, clnt->is_hasql_retry, clnt->snapshot,
+                                     &clnt->modsnap_start_lsn_file, &clnt->modsnap_start_lsn_offset,
+                                     &clnt->last_checkpoint_lsn_file, &clnt->last_checkpoint_lsn_offset);
+    if (rc) {
+        logmsg(LOGMSG_ERROR, "%s: Failed to get modsnap txn start state\n", __func__);
+        goto done;
+    }
+
+    // TODO: Refactor cache_table_versions to not take in a clnt and then call it within bdb_get_modsnap_start_state
+    // so that we're holding the schema lock over less code.
+    rc = cache_table_versions(clnt);
+    if (rc) {
+        logmsg(LOGMSG_ERROR, "%s: Failed to cache table versions\n", __func__);
+        goto done;
+    }
+
+    rc = bdb_register_modsnap(db->handle, clnt->modsnap_start_lsn_file, clnt->modsnap_start_lsn_offset,
+                              clnt->last_checkpoint_lsn_file, clnt->last_checkpoint_lsn_offset,
+                              &clnt->modsnap_registration);
+    if (rc) {
+        logmsg(LOGMSG_ERROR, "%s: Failed to register modsnap txn\n", __func__);
+        goto done;
+    }
+
+    clnt->modsnap_in_progress = 1;
+
+done:
+    unlock_schema_lk();
+    BDB_RELLOCK();
+    return 0;
+}
+
+void clear_modsnap_state(struct sqlclntstate *clnt)
+{
+    assert(clnt->modsnap_in_progress);
+    assert(clnt->modsnap_registration);
+    bdb_unregister_modsnap(thedb->bdb_env, clnt->modsnap_registration);
+    clnt->modsnap_registration = NULL;
+    clnt->modsnap_in_progress = 0;
+}
+
 /* begin; send return code */
 int handle_sql_begin(struct sqlthdstate *thd, struct sqlclntstate *clnt,
                      enum trans_clntcomm sideeffects)
@@ -1733,27 +1816,10 @@ int handle_sql_begin(struct sqlthdstate *thd, struct sqlclntstate *clnt,
                 (clnt->sql) ? clnt->sql : "(???.)");
 
     /* Latch the last commit LSN */
-    struct dbtable *db = &thedb->static_table;
-    assert(db->handle);
-    if (clnt->dbtran.mode == TRANLEVEL_MODSNAP) {
-        if (clnt->is_hasql_retry) {
-            get_snapshot(clnt, (int *) &clnt->modsnap_start_lsn_file, (int *) &clnt->modsnap_start_lsn_offset);
-        }
-        if (bdb_get_modsnap_start_state(db->handle, thedb->bdb_attr, clnt->is_hasql_retry, clnt->snapshot,
-                    &clnt->modsnap_start_lsn_file, &clnt->modsnap_start_lsn_offset, 
-                    &clnt->last_checkpoint_lsn_file, &clnt->last_checkpoint_lsn_offset)) {
-            logmsg(LOGMSG_ERROR, "%s: Failed to get modsnap txn start state\n", __func__);
-            rc = SQLITE_INTERNAL;
-            goto done;
-        }
-
-        if (bdb_register_modsnap(db->handle, clnt->modsnap_start_lsn_file, clnt->modsnap_start_lsn_offset,
-                   clnt->last_checkpoint_lsn_file, clnt->last_checkpoint_lsn_offset, &clnt->modsnap_registration)) {
-            logmsg(LOGMSG_ERROR, "%s: Failed to register modsnap txn\n", __func__);
-            rc = SQLITE_INTERNAL;
-            goto done;
-        }
-        clnt->modsnap_in_progress = 1;
+    assert(!clnt->modsnap_in_progress);
+    if (clnt->dbtran.mode == TRANLEVEL_MODSNAP && (populate_modsnap_state(clnt) != 0)) {
+        rc = SQLITE_INTERNAL;
+        goto done;
     }
 
     if (clnt->osql.replay)
@@ -1988,10 +2054,8 @@ static int do_commitrollback(struct sqlthdstate *thd, struct sqlclntstate *clnt,
 {
     int irc = 0, rc = 0, bdberr = 0;
 
-    clnt->modsnap_in_progress = 0;
-    if (clnt->modsnap_registration) {
-        bdb_unregister_modsnap(thedb->bdb_env, clnt->modsnap_registration);
-        clnt->modsnap_registration = NULL;
+    if (clnt->modsnap_in_progress) {
+        clear_modsnap_state(clnt);
     }
 
     if (!clnt->intrans) {
@@ -2303,10 +2367,8 @@ int handle_sql_commitrollback(struct sqlthdstate *thd,
     int rc = 0;
     int outrc = 0;
 
-    clnt->modsnap_in_progress = 0;
-    if (clnt->modsnap_registration) {
-        bdb_unregister_modsnap(thedb->bdb_env, clnt->modsnap_registration);
-        clnt->modsnap_registration = NULL;
+    if (clnt->modsnap_in_progress) {
+        clear_modsnap_state(clnt);
     }
 
     if (sideeffects == TRANS_CLNTCOMM_NORMAL) {
@@ -3303,16 +3365,18 @@ static int get_prepared_stmt_int(struct sqlthdstate *thd,
 int get_prepared_stmt(struct sqlthdstate *thd, struct sqlclntstate *clnt,
                       struct sql_state *rec, struct errstat *err, int flags)
 {
-    /* sc-thread holds schema-lk in verify_dbstore */
-    if (!clnt->verify_dbstore) {
-        curtran_assert_nolocks();
-        rdlock_schema_lk();
+    curtran_assert_nolocks();
+    assert(!clnt->modsnap_in_progress || clnt->in_client_trans);
+    if (clnt->dbtran.mode == TRANLEVEL_MODSNAP && !clnt->modsnap_in_progress && populate_modsnap_state(clnt)) {
+        return SQLITE_INTERNAL;
     }
+    if (gbl_sleep_5s_after_caching_table_versions) {
+        sleep(5);
+    }
+    rdlock_schema_lk();
     int rc = get_prepared_stmt_int(thd, clnt, rec, err,
                                    flags | PREPARE_RECREATE);
-    if (!clnt->verify_dbstore) {
-        unlock_schema_lk();
-    }
+    unlock_schema_lk();
     if (gbl_stable_rootpages_test) {
         static int skip = 0;
         if (!skip) {
@@ -4019,6 +4083,9 @@ static void sqlite_done(struct sqlthdstate *thd, struct sqlclntstate *clnt,
         fdb_push_free(&clnt->fdb_push);
     if (clnt->typessql_state)
         typessql_end(clnt);
+    if (clnt->modsnap_in_progress && !clnt->in_client_trans) {
+        clear_modsnap_state(clnt);
+    }
 
     if ((rec->status & CACHE_HAS_HINT) && rec->sql != clnt->sql && gbl_eventlog_fullhintsql) { 
         clnt->hint_sql_ref = create_string_ref(rec->sql);
@@ -4289,7 +4356,7 @@ check_version:
 
     if (!thd->sqldb || (rc == SQLITE_SCHEMA_REMOTE)) {
         /* need to refresh things; we need to grab views lock */
-        if (!got_views_lock && !clnt->verify_dbstore) {
+        if (!got_views_lock) {
             unlock_schema_lk();
 
             if (!clnt->dbtran.cursor_tran) {
@@ -5291,9 +5358,8 @@ void cleanup_clnt(struct sqlclntstate *clnt)
     Pthread_mutex_destroy(&clnt->sql_tick_lk);
     Pthread_mutex_destroy(&clnt->sql_lk);
 
-    if (clnt->modsnap_registration) {
-        bdb_unregister_modsnap(thedb->bdb_env, clnt->modsnap_registration);
-        clnt->modsnap_registration = NULL;
+    if (clnt->modsnap_in_progress) {
+        clear_modsnap_state(clnt);
     }
 
     reset_authz_hash(clnt, 1);
@@ -5498,11 +5564,10 @@ void reset_clnt(struct sqlclntstate *clnt, int initial)
         init_bplog_socket(clnt);
     }
 
-    clnt->modsnap_in_progress = 0;
-    if (clnt->modsnap_registration) {
-        bdb_unregister_modsnap(thedb->bdb_env, clnt->modsnap_registration);
-        clnt->modsnap_registration = NULL;
+    if (clnt->modsnap_in_progress) {
+        clear_modsnap_state(clnt);
     }
+
     bzero(&clnt->remsql_set, sizeof(clnt->remsql_set));
     _free_set_commands(clnt);
 }
@@ -5513,10 +5578,8 @@ void reset_clnt_flags(struct sqlclntstate *clnt)
     clnt->has_recording = 0;
     clnt->statement_timedout = 0;
     clnt->writeTransaction = 0;
-    clnt->modsnap_in_progress = 0;
-    if (clnt->modsnap_registration) {
-        bdb_unregister_modsnap(thedb->bdb_env, clnt->modsnap_registration);
-        clnt->modsnap_registration = NULL;
+    if (clnt->modsnap_in_progress) {
+        clear_modsnap_state(clnt);
     }
 }
 
@@ -6507,6 +6570,7 @@ static void gather_connection_int(struct connection_info *c, struct sqlclntstate
     c->is_admin = clnt->admin;
     c->is_ssl = clnt->plugin.has_ssl(clnt);
     c->has_cert = clnt->plugin.has_x509(clnt);
+    c->identity = clnt->externalAuthUser;
     if (!c->has_cert) {
         c->common_name = NULL;
     } else {
@@ -6894,6 +6958,10 @@ static int internal_get_x509_attr(struct sqlclntstate *a, int b, void *c, int d)
 static const char * internal_api_type(struct sqlclntstate *clnt)
 {
     return "internal";
+}
+void *internal_get_identity(struct sqlclntstate *clnt)
+{
+    return NULL;
 }
 
 void start_internal_sql_clnt(struct sqlclntstate *clnt)

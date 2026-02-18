@@ -1642,53 +1642,8 @@ done:
     snprintf(namebuf, len, "$%s_%X", csctag, crc);
 }
 
-struct ixmap {
-    char *oldname;
-    char *newname;
-};
-
-static hash_t *ixname_map = NULL;
-static pthread_mutex_t ixname_lk = PTHREAD_MUTEX_INITIALIZER;
-
-static void map_index(const char *oldname, const char *newname)
-{
-    Pthread_mutex_lock(&ixname_lk);
-    if (ixname_map == NULL) {
-        ixname_map = hash_init_strptr(offsetof(struct ixmap, oldname));
-    }
-    struct ixmap *m = hash_find(ixname_map, &oldname);
-    if (!m) {
-        m = calloc(sizeof(*m), 1);
-        m->oldname = strdup(oldname);
-        m->newname = strdup(newname);
-        hash_add(ixname_map, m);
-    } else if (strcmp(m->newname, newname) != 0) {
-        free(m->newname);
-        m->newname = strdup(newname);
-    }
-    Pthread_mutex_unlock(&ixname_lk);
-}
-
-char *mapped_index(const char *oldname)
-{
-    char *newname = NULL;
-    Pthread_mutex_lock(&ixname_lk);
-    if (ixname_map == NULL) {
-        Pthread_mutex_unlock(&ixname_lk);
-        return NULL;
-    }
-    struct ixmap *m = hash_find(ixname_map, &oldname);
-    if (m) {
-        newname = m->newname;
-    }
-    Pthread_mutex_unlock(&ixname_lk);
-    return newname;
-}
-
 /*
-** Given a comdb2 index, this routine will decide whether to
-** advertise its name as tablename_ix_ixnum or the new style
-** $csctag_hash to SQLite (new style has preceeding $).
+** Forms the 'new-style' index name.
 **
 ** The index name to be adv. to sqlite is returned in namebuf.
 ** A valid name is always returned.
@@ -1696,16 +1651,6 @@ char *mapped_index(const char *oldname)
 void sql_index_name_trans(char *namebuf, int len, struct schema *schema, struct dbtable *db, int ixnum, void *trans)
 {
     form_new_style_name(namebuf, len, schema, schema->csctag, db->tablename);
-    if (stat1_find(namebuf, schema, db, ixnum, trans) > 0) return;
-
-    char *oldstyle = alloca(len);
-    snprintf(oldstyle, len, "%s_ix_%d", db->tablename, ixnum);
-
-    /* If we find an old-name, use the new name */
-    if (stat1_find(oldstyle, schema, db, ixnum, trans) > 0) {
-        map_index(oldstyle, namebuf);
-    }
-    return;
 }
 
 /*
@@ -3818,11 +3763,11 @@ done:
     return rc;
 }
 
-static char *tranlevel_toclntstr(int lvl)
+char *tranlevel_toclntstr(int lvl)
 {
     switch (lvl) {
     case TRANLEVEL_SOSQL:
-        return "SOCKSQL";
+        return "BLOCKSQL";
     case TRANLEVEL_RECOM:
         return "READ COMMITTED";
     case TRANLEVEL_SNAPISOL:
@@ -3845,21 +3790,9 @@ static int snapisol_enabled_correctly()
     return gbl_rowlocks || gbl_snapisol;
 }
 
-static void warn_if_serial_tunable_disabled()
-{
-    if (!gbl_serializable) {
-        logmsg(LOGMSG_WARN,
-               "Using %s transactions without setting enable_serial_isolation will "
-               "be disallowed in a future release.\n",
-               tranlevel_toclntstr(TRANLEVEL_SERIAL));
-    }
-}
-
 static int serial_enabled_correctly()
 {
-    static pthread_once_t warn_once = PTHREAD_ONCE_INIT;
-    pthread_once(&warn_once, warn_if_serial_tunable_disabled);
-    return snapisol_enabled_correctly();
+    return gbl_serializable && snapisol_enabled_correctly();
 }
 
 static int isolation_level_enabled_correctly(const int mode)
@@ -5005,34 +4938,6 @@ int start_new_transaction(struct sqlclntstate *clnt)
     return 0;
 }
 
-static int cache_table_versions(struct sqlclntstate *clnt)
-{
-    if (clnt->dbtran.table_version_cache) {
-        bdb_free_table_version_cache(clnt->dbtran.table_version_cache);
-        clnt->dbtran.table_version_cache = NULL;
-    }
-
-    int rc = bdb_init_table_version_cache(&clnt->dbtran.table_version_cache);
-    if (rc) {
-        logmsg(LOGMSG_ERROR,
-               "%s failed initialize table verison cache rc=%d\n",
-               __func__, rc);
-        return rc;
-    }
-
-    int bdberr;
-    rc = bdb_osql_cache_table_versions(thedb->bdb_env,
-        clnt->dbtran.table_version_cache, &bdberr);
-    if (rc) {
-        logmsg(LOGMSG_ERROR,
-               "%s failed to cache table versions rc=%d bdberr=%d\n",
-               __func__, rc, bdberr);
-        return rc;
-    }
-
-    return 0;
-}
-
 static int must_start_new_transaction(const struct sqlclntstate *clnt, int is_writer)
 {
     if (is_writer) { return 1; }
@@ -5088,30 +4993,6 @@ int sqlite3BtreeBeginTrans(Vdbe *vdbe, Btree *pBt, int wrflag, int *pSchemaVersi
     }
 #endif
 
-    struct dbtable *db =
-        &thedb->static_table; 
-    /* Latch last commit LSN */
-    if ((clnt->dbtran.mode == TRANLEVEL_MODSNAP) && !clnt->modsnap_in_progress && (db->handle != NULL)) {
-            if (clnt->is_hasql_retry) {
-                get_snapshot(clnt, (int *) &clnt->modsnap_start_lsn_file, (int *) &clnt->modsnap_start_lsn_offset);
-            }
-            if (bdb_get_modsnap_start_state(db->handle, thedb->bdb_attr, clnt->is_hasql_retry, clnt->snapshot, 
-                    &clnt->modsnap_start_lsn_file, &clnt->modsnap_start_lsn_offset, &clnt->last_checkpoint_lsn_file, 
-                    &clnt->last_checkpoint_lsn_offset)) {
-                logmsg(LOGMSG_ERROR, "%s: Failed to get modsnap txn start state\n", __func__);
-                rc = SQLITE_INTERNAL;
-                goto done;
-            }
-
-            if (bdb_register_modsnap(db->handle, clnt->modsnap_start_lsn_file, clnt->modsnap_start_lsn_offset,
-                    clnt->last_checkpoint_lsn_file, clnt->last_checkpoint_lsn_offset, &clnt->modsnap_registration)) {
-                logmsg(LOGMSG_ERROR, "%s: Failed to register modsnap txn\n", __func__);
-                rc = SQLITE_INTERNAL;
-                goto done;
-            }
-            clnt->modsnap_in_progress = 1;
-    }
-
     /* already have a transaction, keep using it until it commits/aborts */
     if (clnt->intrans || clnt->in_sqlite_init ||
         (clnt->ctrl_sqlengine != SQLENG_STRT_STATE &&
@@ -5147,9 +5028,7 @@ int sqlite3BtreeBeginTrans(Vdbe *vdbe, Btree *pBt, int wrflag, int *pSchemaVersi
         goto done;
     }
 
-    if (clnt->dbtran.mode == TRANLEVEL_SNAPISOL ||
-        clnt->dbtran.mode == TRANLEVEL_SERIAL ||
-        clnt->dbtran.mode == TRANLEVEL_MODSNAP) {
+    if (clnt->dbtran.mode == TRANLEVEL_SNAPISOL || clnt->dbtran.mode == TRANLEVEL_SERIAL) {
         rc = cache_table_versions(clnt);
         if (rc) {
             logmsg(LOGMSG_ERROR, "%s: Failed to cache table versions\n", __func__);
@@ -5228,12 +5107,9 @@ int sqlite3BtreeCommit(Btree *pBt)
     if (clnt->selectv_arr)
         currangearr_coalesce(clnt->selectv_arr);
 
-    if (!clnt->in_sqlite_init && (clnt->ctrl_sqlengine != SQLENG_INTRANS_STATE) && (clnt->ctrl_sqlengine != SQLENG_STRT_STATE)) {
-        clnt->modsnap_in_progress = 0;
-        if (clnt->modsnap_registration) {
-            bdb_unregister_modsnap(thedb->bdb_env, clnt->modsnap_registration);
-            clnt->modsnap_registration = NULL;
-        }
+    if (clnt->modsnap_in_progress && !clnt->in_sqlite_init && (clnt->ctrl_sqlengine != SQLENG_INTRANS_STATE) &&
+        (clnt->ctrl_sqlengine != SQLENG_STRT_STATE)) {
+        clear_modsnap_state(clnt);
     }
     if (!clnt->intrans || clnt->in_sqlite_init ||
         (!clnt->in_sqlite_init && clnt->ctrl_sqlengine != SQLENG_FNSH_STATE &&
@@ -5405,13 +5281,14 @@ int sqlite3BtreeCommit(Btree *pBt)
             }
         } else {
             rc = osql_sock_commit(clnt, OSQL_SOCK_REQ, TRANS_CLNTCOMM_NORMAL);
-            osqlstate_t *osql = &thd->clnt->osql;
-            if (osql->xerr.errval == COMDB2_SCHEMACHANGE_OK) {
-                osql->xerr.errval = 0;
-            }
         }
         break;
 
+    }
+
+    osqlstate_t *osql = &thd->clnt->osql;
+    if (osql->xerr.errval == COMDB2_SCHEMACHANGE_OK) {
+        osql->xerr.errval = 0;
     }
 
     clnt->ins_keys = 0ULL;
@@ -12989,26 +12866,6 @@ static int run_verify_indexes_query(char *sql, struct schema *sc, Mem *min,
     return rc;
 }
 
-static int run_verify_dbstore_function(char *sql)
-{
-    struct schema_mem sm = {0};
-
-    struct sqlclntstate clnt;
-    start_internal_sql_clnt(&clnt);
-    clnt.dbtran.mode = TRANLEVEL_SOSQL;
-    clnt.sql = sql;
-    clnt.admin = gbl_force_writesql;
-    clnt.schema_mems = &sm;
-    clnt.verify_dbstore = 1;
-
-    int rc = dispatch_sql_query(&clnt);
-    rc = rc ? rc : clnt.had_errors;
-
-    end_internal_sql_clnt(&clnt);
-
-    return rc;
-}
-
 unsigned long long verify_indexes(struct dbtable *db, uint8_t *rec,
                                   blob_buffer_t *blobs, size_t maxblobs,
                                   int is_alter)
@@ -13604,53 +13461,4 @@ int comdb2_is_field_indexable(const char *table_name, int fld_idx) {
     }
     return 1;
 
-}
-
-static void legacy_sndbak(struct ireq *iq, int rc, int len) {
-    struct buf_lock_t *p_slock = iq->request_data;
-    p_slock->len = len;
-    p_slock->rc = rc;
-    signal_buflock(p_slock);
-}
-
-static void legacy_iq_setup(struct ireq *iq, void *setup_data) {
-    struct sqlclntstate *clnt = (struct sqlclntstate*) setup_data;
-    iq->ipc_sndbak = legacy_sndbak;
-    iq->has_ssl = clnt->plugin.has_ssl(clnt);
-    get_client_origin(iq->corigin, sizeof(iq->corigin), clnt);
-}
-
-extern pthread_mutex_t buf_lock;
-extern pool_t *p_slocks; /* pool of socket locks*/
-int do_comdb2_legacy(void *payload, int payloadlen, struct sqlclntstate *clnt, int luxref, int flags, int *outlen, int *rcode) {
-    int rc;
-
-    struct buf_lock_t *p_slock = NULL;
-    Pthread_mutex_lock(&buf_lock);
-    p_slock = pool_getablk(p_slocks);
-    Pthread_mutex_unlock(&buf_lock);
-
-    Pthread_mutex_init(&(p_slock->req_lock), 0);
-    Pthread_cond_init(&(p_slock->wait_cond), NULL);
-    p_slock->bigbuf = (uint8_t*) payload;
-    p_slock->sb = NULL;
-    p_slock->reply_state = REPLY_STATE_NA;
-
-    int state;
-    Pthread_mutex_lock(&p_slock->req_lock);
-    rc = handle_buf_main2(thedb, NULL, payload, ((uint8_t*)payload) + 1024*64, 0, clnt->origin, clnt->last_pid, clnt->argv0, NULL, REQ_SQLLEGACY, p_slock, luxref, 0, NULL, 0, flags, legacy_iq_setup, clnt, 1, clnt->authdata);
-    do {
-        state = p_slock->reply_state;
-        if (state == REPLY_STATE_NA) {
-            Pthread_cond_wait(&p_slock->wait_cond, &p_slock->req_lock); 
-            state = p_slock->reply_state;
-       }
-        else {
-            Pthread_mutex_unlock(&p_slock->req_lock);
-        }
-    } while (state == REPLY_STATE_NA);
-
-    *outlen = p_slock->len;
-    *rcode = p_slock->rc;
-    return rc;
 }

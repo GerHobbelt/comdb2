@@ -519,6 +519,7 @@ struct plugin_callbacks {
     SQLITE_CALLBACK_API(sqlite3_value *, value);      /* sqlite3_column_value */
     const intv_t *(*column_interval)(struct sqlclntstate *, sqlite3_stmt *, int, int);  /* sqlite3_column_interval*/
     int (*sqlite_error)(struct sqlclntstate *, sqlite3_stmt *, const char **errstr);    /* sqlite3_errcode */
+    void *(*get_identity)(struct sqlclntstate *);
 };
 
 #define make_plugin_callback(clnt, name, func)                                 \
@@ -527,63 +528,64 @@ struct plugin_callbacks {
 #define make_plugin_optional_null(clnt, name)                                  \
     (clnt)->plugin.column_##name = NULL
 
-#define plugin_set_callbacks(clnt, name)                                       \
-    do {                                                                       \
-        make_plugin_callback(clnt, name, write_response);                      \
-        make_plugin_callback(clnt, name, read_response);                       \
-        make_plugin_callback(clnt, name, save_stmt);                           \
-        make_plugin_callback(clnt, name, restore_stmt);                        \
-        make_plugin_callback(clnt, name, destroy_stmt);                        \
-        make_plugin_callback(clnt, name, print_stmt);                          \
-        make_plugin_callback(clnt, name, param_count);                         \
-        make_plugin_callback(clnt, name, param_index);                         \
-        make_plugin_callback(clnt, name, param_value);                         \
-        make_plugin_callback(clnt, name, override_count);                      \
-        make_plugin_callback(clnt, name, override_type);                       \
-        make_plugin_callback(clnt, name, has_cnonce);                          \
-        make_plugin_callback(clnt, name, set_cnonce);                          \
-        make_plugin_callback(clnt, name, clr_cnonce);                          \
-        make_plugin_callback(clnt, name, get_cnonce);                          \
-        make_plugin_callback(clnt, name, get_snapshot);                        \
-        make_plugin_callback(clnt, name, upd_snapshot);                        \
-        make_plugin_callback(clnt, name, clr_snapshot);                        \
-        make_plugin_callback(clnt, name, has_high_availability);               \
-        make_plugin_callback(clnt, name, set_high_availability);               \
-        make_plugin_callback(clnt, name, clr_high_availability);               \
-        make_plugin_callback(clnt, name, get_high_availability);               \
-        make_plugin_callback(clnt, name, has_parallel_sql);                    \
-        make_plugin_callback(clnt, name, add_steps);                           \
-        make_plugin_callback(clnt, name, setup_client_info);                   \
-        make_plugin_callback(clnt, name, skip_row);                            \
-        make_plugin_callback(clnt, name, log_context);                         \
-        make_plugin_callback(clnt, name, get_client_starttime);                \
-        make_plugin_callback(clnt, name, get_client_retries);                  \
-        make_plugin_callback(clnt, name, send_intrans_response);               \
-        make_plugin_callback(clnt, name, close);                               \
-        make_plugin_callback(clnt, name, flush);                               \
-        make_plugin_callback(clnt, name, get_fileno);                          \
-        make_plugin_callback(clnt, name, get_x509_attr);                       \
-        make_plugin_callback(clnt, name, has_ssl);                             \
-        make_plugin_callback(clnt, name, has_x509);                            \
-        make_plugin_callback(clnt, name, local_check);                         \
-        make_plugin_callback(clnt, name, peer_check);                          \
-        make_plugin_callback(clnt, name, get_authdata);                        \
-        make_plugin_callback(clnt, name, free_authdata);                       \
-        make_plugin_callback(clnt, name, api_type);                            \
-        make_plugin_optional_null(clnt, count);                                \
-        make_plugin_optional_null(clnt, type);                                 \
-        make_plugin_optional_null(clnt, int64);                                \
-        make_plugin_optional_null(clnt, double);                               \
-        make_plugin_optional_null(clnt, text);                                 \
-        make_plugin_optional_null(clnt, bytes);                                \
-        make_plugin_optional_null(clnt, blob);                                 \
-        make_plugin_optional_null(clnt, datetime);                             \
-        make_plugin_optional_null(clnt, interval);                             \
-        make_plugin_optional_null(clnt, value);                                \
-        (clnt)->plugin.state = NULL;                                           \
-        (clnt)->plugin.next_row = NULL;                                        \
-        (clnt)->plugin.tzname = NULL;                                          \
-        (clnt)->plugin.query_data_func = NULL;                                 \
+#define plugin_set_callbacks(clnt, name)                                                                               \
+    do {                                                                                                               \
+        make_plugin_callback(clnt, name, write_response);                                                              \
+        make_plugin_callback(clnt, name, read_response);                                                               \
+        make_plugin_callback(clnt, name, save_stmt);                                                                   \
+        make_plugin_callback(clnt, name, restore_stmt);                                                                \
+        make_plugin_callback(clnt, name, destroy_stmt);                                                                \
+        make_plugin_callback(clnt, name, print_stmt);                                                                  \
+        make_plugin_callback(clnt, name, param_count);                                                                 \
+        make_plugin_callback(clnt, name, param_index);                                                                 \
+        make_plugin_callback(clnt, name, param_value);                                                                 \
+        make_plugin_callback(clnt, name, override_count);                                                              \
+        make_plugin_callback(clnt, name, override_type);                                                               \
+        make_plugin_callback(clnt, name, has_cnonce);                                                                  \
+        make_plugin_callback(clnt, name, set_cnonce);                                                                  \
+        make_plugin_callback(clnt, name, clr_cnonce);                                                                  \
+        make_plugin_callback(clnt, name, get_cnonce);                                                                  \
+        make_plugin_callback(clnt, name, get_snapshot);                                                                \
+        make_plugin_callback(clnt, name, upd_snapshot);                                                                \
+        make_plugin_callback(clnt, name, clr_snapshot);                                                                \
+        make_plugin_callback(clnt, name, has_high_availability);                                                       \
+        make_plugin_callback(clnt, name, set_high_availability);                                                       \
+        make_plugin_callback(clnt, name, clr_high_availability);                                                       \
+        make_plugin_callback(clnt, name, get_high_availability);                                                       \
+        make_plugin_callback(clnt, name, has_parallel_sql);                                                            \
+        make_plugin_callback(clnt, name, add_steps);                                                                   \
+        make_plugin_callback(clnt, name, setup_client_info);                                                           \
+        make_plugin_callback(clnt, name, skip_row);                                                                    \
+        make_plugin_callback(clnt, name, log_context);                                                                 \
+        make_plugin_callback(clnt, name, get_client_starttime);                                                        \
+        make_plugin_callback(clnt, name, get_client_retries);                                                          \
+        make_plugin_callback(clnt, name, send_intrans_response);                                                       \
+        make_plugin_callback(clnt, name, close);                                                                       \
+        make_plugin_callback(clnt, name, flush);                                                                       \
+        make_plugin_callback(clnt, name, get_fileno);                                                                  \
+        make_plugin_callback(clnt, name, get_x509_attr);                                                               \
+        make_plugin_callback(clnt, name, has_ssl);                                                                     \
+        make_plugin_callback(clnt, name, has_x509);                                                                    \
+        make_plugin_callback(clnt, name, local_check);                                                                 \
+        make_plugin_callback(clnt, name, peer_check);                                                                  \
+        make_plugin_callback(clnt, name, get_authdata);                                                                \
+        make_plugin_callback(clnt, name, free_authdata);                                                               \
+        make_plugin_callback(clnt, name, api_type);                                                                    \
+        make_plugin_callback(clnt, name, get_identity);                                                                \
+        make_plugin_optional_null(clnt, count);                                                                        \
+        make_plugin_optional_null(clnt, type);                                                                         \
+        make_plugin_optional_null(clnt, int64);                                                                        \
+        make_plugin_optional_null(clnt, double);                                                                       \
+        make_plugin_optional_null(clnt, text);                                                                         \
+        make_plugin_optional_null(clnt, bytes);                                                                        \
+        make_plugin_optional_null(clnt, blob);                                                                         \
+        make_plugin_optional_null(clnt, datetime);                                                                     \
+        make_plugin_optional_null(clnt, interval);                                                                     \
+        make_plugin_optional_null(clnt, value);                                                                        \
+        (clnt)->plugin.state = NULL;                                                                                   \
+        (clnt)->plugin.next_row = NULL;                                                                                \
+        (clnt)->plugin.tzname = NULL;                                                                                  \
+        (clnt)->plugin.query_data_func = NULL;                                                                         \
     } while (0)
 
 int param_count(struct sqlclntstate *);
@@ -1080,12 +1082,14 @@ struct sqlclntstate {
     LISTC_T(struct participant) participants;
 
     unsigned disabled_logdel : 1; /* 1 if this clnt disabled logdel using set stmt and has not tried to re-enable it */
-    unsigned verify_dbstore : 1;
     unsigned multiline : 1;
     int tail_offset;
 
     struct features features;
     int discard_this; /* set by a cancel() trap, complement thd->stop_this_statement for queued request */
+
+    // this is not an SQL request, distpatch it elsewhere
+    int is_tagged;
 };
 typedef struct sqlclntstate sqlclntstate;
 
@@ -1347,6 +1351,7 @@ struct connection_info {
     int64_t has_cert; /* 1 if the SSL connection has an X509 certificate */
     char *common_name; /* common name in the certificate */
     char common_name_str[ub_common_name];
+    char *identity;
 
     /* latched in sqlinterfaces, not returned */ 
     time_t connect_time_int;

@@ -24,6 +24,10 @@
   at multiple places.
 */
 
+REGISTER_TUNABLE(
+    "sleep_5s_after_caching_table_versions",
+    "Sleep for 5 seconds between caching table versions and getting schema lock in get_prepared_stmt (Default OFF)",
+    TUNABLE_BOOLEAN, &gbl_sleep_5s_after_caching_table_versions, 0, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("abort_during_downgrade_if_scs_dont_stop", "Abort if scs don't stop within 60 seconds"
                  "after starting a downgrade (default OFF)", TUNABLE_BOOLEAN,
                  &gbl_abort_during_downgrade_if_scs_dont_stop, 0, NULL, NULL,
@@ -974,10 +978,8 @@ REGISTER_TUNABLE("prefaulthelperthreads",
                  "Max number of prefault helper threads. (Default: 0)",
                  TUNABLE_INTEGER, &gbl_prefaulthelperthreads, READONLY, NULL,
                  NULL, NULL, NULL);
-REGISTER_TUNABLE("print_syntax_err",
-                 "Trace all SQL with syntax errors. (Default: off)",
-                 TUNABLE_BOOLEAN, &gbl_print_syntax_err, READONLY | NOARG, NULL,
-                 NULL, NULL, NULL);
+REGISTER_TUNABLE("print_syntax_err", "Trace all SQL with syntax errors. (Default: off)", TUNABLE_BOOLEAN,
+                 &gbl_print_syntax_err, 0, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("prioritize_queries",
                  "Prioritize SQL queries based on loaded rulesets. "
                  "(Default: off)", TUNABLE_BOOLEAN, &gbl_prioritize_queries,
