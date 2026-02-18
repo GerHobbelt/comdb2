@@ -34,6 +34,8 @@
 #include "truncate_log.h"
 #include "reversesql.h"
 #include "reverse_conn.h"
+#include <rtcpu.h>
+#include <machclass.h>
 
 #include <parse_lsn.h>
 #include <logmsg.h>
@@ -57,7 +59,7 @@ typedef struct DB_Connection {
 int gbl_physrep_debug = 0;
 int gbl_physrep_reconnect_interval = 3600; // force re-registration every hour
 int gbl_physrep_reconnect_penalty = 0;
-int gbl_blocking_physrep = 0;
+int gbl_blocking_physrep = 1;
 int gbl_physrep_fanout = 8;
 int gbl_physrep_max_candidates = 6;
 int gbl_physrep_max_pending_replicants = 10;
@@ -72,6 +74,7 @@ int gbl_physrep_revconn_check_interval = 60;
 int gbl_physrep_update_registry_interval = 60;
 int gbl_physrep_shuffle_host_list = 0;
 int gbl_physrep_i_am_metadb = 0;
+int gbl_physrep_filter_by_class = 1;
 int gbl_started_physrep_threads = 0;
 
 unsigned int physrep_min_logfile;
@@ -84,15 +87,6 @@ char *gbl_physrep_source_host;
 char *gbl_physrep_metadb_name;
 char *gbl_physrep_metadb_host;
 
-struct metadb {
-    char *dbname;
-    char *host;
-    char **hosts;
-    pthread_mutex_t lk;
-    int host_count;
-};
-
-#define MAX_ALTERNATE_METADBS 10
 struct metadb gbl_altmetadb[MAX_ALTERNATE_METADBS] = {0};
 __thread int altmetadb_index[MAX_ALTERNATE_METADBS] = {0};
 int gbl_altmetadb_count = 0;
@@ -187,6 +181,16 @@ void physrep_fanout_dump(void)
         physrep_logmsg(LOGMSG_USER, "no fanout overrides\n");
     }
     Pthread_mutex_unlock(&fanout_lk);
+}
+
+void physrep_alt_metadb_print(void)
+{
+    physrep_logmsg(LOGMSG_USER, "Alternate metadb count: %d\n", gbl_altmetadb_count);
+    for (int i = 0; i < gbl_altmetadb_count; ++i) {
+        physrep_logmsg(LOGMSG_USER, "  metadb %d: dbname %s host %s\n", i,
+                       gbl_altmetadb[i].dbname ? gbl_altmetadb[i].dbname : "NULL",
+                       gbl_altmetadb[i].host ? gbl_altmetadb[i].host : "NULL");
+    }
 }
 
 void cleanup_hosts()
@@ -672,6 +676,8 @@ int is_valid_lsn(unsigned int file, unsigned int offset)
            offset == get_next_offset(thedb->bdb_env->dbenv, info);
 }
 
+extern __thread int physrep_out_of_order;
+
 static LOG_INFO handle_record(cdb2_hndl_tp *repl_db, LOG_INFO prev_info)
 {
     /* vars for 1 record */
@@ -691,6 +697,13 @@ static LOG_INFO handle_record(cdb2_hndl_tp *repl_db, LOG_INFO prev_info)
     if ((rc = char_to_lsn(lsn, &file, &offset)) != 0) {
         physrep_logmsg(LOGMSG_ERROR, "%s:%d: Could not parse lsn %s\n",
                        __func__, __LINE__, lsn);
+    }
+    if (file == -1 && offset == -1) {
+        if (gbl_physrep_debug) {
+            physrep_logmsg(LOGMSG_USER, "%s:%d requested invalid record, force reconnect\n", __func__, __LINE__);
+        }
+        physrep_out_of_order = 1;
+        return prev_info;
     }
     if (gbl_physrep_debug) {
         physrep_logmsg(LOGMSG_USER, "%s:%d: Processing record (lsn %d:%d)\n",
@@ -765,6 +778,65 @@ static LOG_INFO handle_record(cdb2_hndl_tp *repl_db, LOG_INFO prev_info)
     return next_info;
 }
 
+static enum mach_class normalize_class(enum mach_class class)
+{
+    if (class == CLASS_UAT)
+        return CLASS_BETA;
+    if (class == CLASS_FUZZ || class == CLASS_INTEGRATION)
+        return CLASS_TEST;
+    return class;
+}
+
+static int physrep_class_allow_source(const char *hostname)
+{
+    enum mach_class src_class = normalize_class(get_mach_class(hostname));
+    enum mach_class my_class = normalize_class(get_my_mach_class());
+    /*
+        CLASS_UNKNOWN = 0,
+        CLASS_TEST = 1,
+        CLASS_ALPHA = 2,
+        CLASS_UAT = 3,
+        CLASS_BETA = 4,
+        CLASS_PROD = 5,
+    */
+    int rtn = (my_class <= src_class);
+    if (!rtn) {
+        physrep_logmsg(LOGMSG_INFO, "%s discarding source %s class %s (my class is %s)\n", __func__, hostname,
+                       mach_class_class2tier(src_class), mach_class_class2tier(my_class));
+    }
+    return rtn;
+}
+
+int physrep_allowed_source(const char *dbname, const char *hostname)
+{
+    bdb_state_type *bdb_state = gbl_bdb_state;
+
+    /* Exclude anything which is part of this cluster */
+    if (!strcmp(dbname, gbl_dbname)) {
+        struct host_node_info nodes[REPMAX];
+        int num_nodes;
+        num_nodes = net_get_nodes_info(bdb_state->repinfo->netinfo, REPMAX, nodes);
+        for (int i = 0; i < num_nodes; ++i) {
+            if (!strcmp(nodes[i].host, hostname)) {
+                if (gbl_physrep_debug) {
+                    physrep_logmsg(LOGMSG_USER, "%s: discarding same-cluster mach %s\n", __func__, hostname);
+                }
+                return 0;
+            }
+        }
+    }
+
+    /* Exclude any lower tier */
+    if (gbl_physrep_filter_by_class && !physrep_class_allow_source(hostname)) {
+        if (gbl_physrep_debug) {
+            enum mach_class class = get_mach_class(hostname);
+            physrep_logmsg(LOGMSG_USER, "%s: discard lower-tier source, %s\n", __func__, mach_class_class2tier(class));
+        }
+        return 0;
+    }
+    return 1;
+}
+
 static int register_self(cdb2_hndl_tp *repl_metadb)
 {
     char cmd[120+nodes_list_sz];
@@ -833,9 +905,10 @@ static int register_self(cdb2_hndl_tp *repl_metadb)
                 char *dbname = (char *)cdb2_column_value(repl_metadb, 1);
                 char *hostname = (char *)cdb2_column_value(repl_metadb, 2);
 
-                add_replicant_host(hostname, dbname);
-
-                ++ candidate_leaders_count;
+                if (physrep_allowed_source(dbname, hostname)) {
+                    add_replicant_host(hostname, dbname);
+                    ++candidate_leaders_count;
+                }
             }
             last_register = time(NULL);
 
@@ -1361,13 +1434,50 @@ static int do_wait_for_reverse_conn(cdb2_hndl_tp *repl_metadb) {
        This is the database/node that to replicant connects to retrieve and
        apply physical logs.
 */
-int gbl_physrep_pollms = 200;
-extern __thread int physrep_out_of_order;
+
+static int get_current_lcgen(cdb2_hndl_tp *repl_db, int64_t *lcgen)
+{
+    char cmd[200];
+    int rc;
+    rc = snprintf(cmd, sizeof(cmd), "select * from comdb2_transaction_logs limit 1");
+    if (rc < 0 || rc >= sizeof(cmd)) {
+        physrep_logmsg(LOGMSG_ERROR, "%s:%d: Buffer is not long enough!\n", __func__, __LINE__);
+        return 1;
+    }
+
+    if (gbl_physrep_debug)
+        physrep_logmsg(LOGMSG_USER, "%s:%d Executing: %s\n", __func__, __LINE__, cmd);
+
+    rc = cdb2_run_statement(repl_db, cmd);
+    if (rc == CDB2_OK) {
+        while ((rc = cdb2_next_record(repl_db)) == CDB2_OK) {
+            int numcolumns = cdb2_numcolumns(repl_db);
+            if (numcolumns > 7) {
+                *lcgen = *(int64_t *)cdb2_column_value(repl_db, 7);
+                if (gbl_physrep_debug) {
+                    physrep_logmsg(LOGMSG_USER, "%s:%d first lcgen: %" PRId64 "\n", __func__, __LINE__, *lcgen);
+                }
+            } else {
+                *lcgen = -1;
+                if (gbl_physrep_debug) {
+                    physrep_logmsg(LOGMSG_USER, "%s:%d lcgen column not found, set to -1\n", __func__, __LINE__);
+                }
+            }
+        }
+    } else {
+        physrep_logmsg(LOGMSG_ERROR, "%s:%d Failed to execute (rc: %d)\n", __func__, __LINE__, rc);
+    }
+
+    return 0;
+}
+
+int gbl_physrep_pollms = 50;
 static void *physrep_worker(void *args)
 {
     comdb2_name_thread(__func__);
 
     volatile int64_t gen, highest_gen = 0;
+    int64_t first_lcgen = -1;
     size_t sql_cmd_len = 150;
     char sql_cmd[sql_cmd_len];
     int do_truncate = 0;
@@ -1376,6 +1486,8 @@ static void *physrep_worker(void *args)
     int is_revconn = -1;
     int last_revconn_check = 0;
     int last_update_registry = 0;
+    int pollms;
+    unsigned int file, offset;
     LOG_INFO info;
     LOG_INFO prev_info;
     DB_Connection *repl_db_cnct = NULL;
@@ -1403,8 +1515,6 @@ repl_loop:
             if (repl_db_connected) {
                 close_repl_connection(repl_db_cnct, repl_db, __func__, __LINE__);
             }
-            if (gbl_physrep_debug)
-                physrep_logmsg(LOGMSG_USER, "I am not the LEADER node, skipping async-replication\n");
             goto sleep_and_retry;
         }
 
@@ -1543,6 +1653,10 @@ repl_loop:
 
         if (do_truncate && repl_db) {
             info = get_last_lsn(thedb->bdb_env);
+            if (get_current_lcgen(repl_db, &first_lcgen) != 0) {
+                close_repl_connection(repl_db_cnct, repl_db, __func__, __LINE__);
+                goto sleep_and_retry;
+            }
             prev_info = handle_truncation(repl_db, info);
             if (prev_info.file == 0) {
                 close_repl_connection(repl_db_cnct, repl_db, __func__, __LINE__);
@@ -1565,10 +1679,8 @@ repl_loop:
 
         prev_info = info;
 
-        rc = snprintf(sql_cmd, sql_cmd_len,
-                      "select * from comdb2_transaction_logs('{%u:%u}'%s)",
-                      info.file, info.offset,
-                      (gbl_blocking_physrep ? ", NULL, 1" : ""));
+        rc = snprintf(sql_cmd, sql_cmd_len, "select * from comdb2_transaction_logs('{%u:%u}', NULL%s)", info.file,
+                      info.offset, (gbl_blocking_physrep ? ",9" : ",8"));
         if (rc < 0 || rc >= sql_cmd_len)
             physrep_logmsg(LOGMSG_ERROR, "%s:%d Command buffer is not long enough!\n", __func__, __LINE__);
         if (gbl_physrep_debug)
@@ -1589,11 +1701,37 @@ repl_loop:
             goto sleep_and_retry;
         }
 
+        /* If this record is a sentinel, close the connection */
+        char *lsn = (char *)cdb2_column_value(repl_db, 0);
+        if (((rc = char_to_lsn(lsn, &file, &offset)) != 0) || (file == -1 && offset == -1)) {
+            if (gbl_physrep_debug) {
+                physrep_logmsg(LOGMSG_USER, "%s:%d: Got sentinel record, close connection\n", __func__, __LINE__);
+            }
+            close_repl_connection(repl_db_cnct, repl_db, __func__, __LINE__);
+            do_truncate = 1;
+            first_lcgen = -1;
+            goto repl_loop;
+        }
+
         /* our log matches, so apply each record log received */
         while (stop_physrep_worker == 0 && thedb->master == gbl_myhostname && !do_truncate &&
                (rc = cdb2_next_record(repl_db)) == CDB2_OK) {
-            /* check the generation id to make sure the master hasn't
-             * switched */
+            /* log-cursor-gen tells us if the source has truncated its txnlog */
+            int numcolumns = cdb2_numcolumns(repl_db);
+            if (numcolumns > 7) {
+                int64_t *lcgen = (int64_t *)cdb2_column_value(repl_db, 7);
+                if (first_lcgen > -1 && *lcgen != first_lcgen) {
+                    if (gbl_physrep_debug) {
+                        physrep_logmsg(LOGMSG_USER,
+                                       "%s:%d: source logfile has been truncated, close connection and truncate\n",
+                                       __func__, __LINE__);
+                    }
+                    close_repl_connection(repl_db_cnct, repl_db, __func__, __LINE__);
+                    do_truncate = 1;
+                    first_lcgen = -1;
+                    goto repl_loop;
+                }
+            }
 
             int64_t *rec_gen = (int64_t *)cdb2_column_value(repl_db, 2);
             if (rec_gen && *rec_gen > highest_gen) {
@@ -1647,7 +1785,14 @@ repl_loop:
             do_truncate = 1;
         }
 sleep_and_retry:
-        poll(0, 0, gbl_physrep_pollms);
+        if ((thedb->master != gbl_myhostname) || !repl_db_connected) {
+            sleep(1);
+        } else {
+            pollms = gbl_physrep_pollms;
+            if (pollms > 0) {
+                poll(0, 0, pollms);
+            }
+        }
     }
 
     if (repl_db_connected == 1) {

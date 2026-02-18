@@ -106,9 +106,8 @@ static int rd_evbuffer_ciphertext(struct newsql_appdata_evbuffer *);
 static void disable_ssl_evbuffer(struct newsql_appdata_evbuffer *);
 static int newsql_write_hdr_evbuffer(struct sqlclntstate *, int, int);
 
-static void free_newsql_appdata_evbuffer(int dummyfd, short what, void *arg)
+static void free_newsql_appdata_evbuffer(struct newsql_appdata_evbuffer *appdata)
 {
-    struct newsql_appdata_evbuffer *appdata = arg;
     struct sqlclntstate *clnt = &appdata->clnt;
     int fd = appdata->fd;
 
@@ -149,26 +148,10 @@ static void free_newsql_appdata_evbuffer(int dummyfd, short what, void *arg)
     Close(fd);
 }
 
-struct event *high_priority_event_new(struct event_base *base, evutil_socket_t fd, short what,
-                                      event_callback_fn fn, void *data)
+static void newsql_cleanup(int dummyfd, short what, void *data)
 {
-    struct event *ev = event_new(base, fd, what, fn, data);
-    event_priority_set(ev, 1);
-    return ev;
-}
-
-struct event *std_priority_event_new(struct event_base *base, evutil_socket_t fd, short what,
-                                     event_callback_fn fn, void *data)
-{
-    struct event *ev = event_new(base, fd, what, fn, data);
-    event_priority_set(ev, 2);
-    return ev;
-}
-
-static void newsql_cleanup(struct newsql_appdata_evbuffer *appdata)
-{
-    appdata->cleanup_ev = high_priority_event_new(appdata->base, -1, 0, free_newsql_appdata_evbuffer, appdata);
-    event_active(appdata->cleanup_ev, 0, 0);
+    struct newsql_appdata_evbuffer *appdata = data;
+    free_newsql_appdata_evbuffer(appdata);
 }
 
 static int newsql_flush_evbuffer(struct sqlclntstate *clnt)
@@ -196,7 +179,8 @@ static int newsql_done_cb(struct sqlclntstate *clnt)
         appdata->query = NULL;
         evtimer_once(appdata->base, rd_hdr, appdata);
     } else {
-        newsql_cleanup(appdata);
+        appdata->cleanup_ev = event_new(appdata->base, -1, 0, newsql_cleanup, appdata);
+        event_active(appdata->cleanup_ev, 0, 0);
     }
     return 0;
 }
@@ -289,7 +273,7 @@ static int newsql_ping_pong_evbuffer(struct sqlclntstate *clnt)
     if (!appdata->ping) {
         appdata->ping = malloc(sizeof(struct ping_pong));
         int flags = EV_READ | EV_TIMEOUT;
-        appdata->ping->ev = std_priority_event_new(wrbase, appdata->fd, flags, ping_pong_cb, appdata);
+        appdata->ping->ev = event_new(wrbase, appdata->fd, flags, ping_pong_cb, appdata);
     }
     struct ping_pong *ping = appdata->ping;
     ping->status = -1;
@@ -309,7 +293,7 @@ static void wr_dbinfo(int dummyfd, short what, void *arg)
 static void wr_dbinfo_int(struct newsql_appdata_evbuffer *appdata, int write_result)
 {
     if (write_result <= 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
-        newsql_cleanup(appdata);
+        free_newsql_appdata_evbuffer(appdata);
         return;
     }
     struct evbuffer *wr_buf = sql_wrbuf(appdata->writer);
@@ -434,6 +418,7 @@ static int ssl_check(struct newsql_appdata_evbuffer *appdata, int have_ssl, int 
 
 static int dispatch_client(struct newsql_appdata_evbuffer *appdata)
 {
+    ATOMIC_ADD64(gbl_nnewsql, 1);
     return dispatch_sql_query_no_wait(&appdata->clnt);
 }
 
@@ -517,6 +502,18 @@ static int dispatch_tagged(struct sqlclntstate *clnt)
         comdbg_flags = flibc_intflip(comdbg_flags);
     }
 
+    if (!bdb_am_i_coherent(thedb->bdb_env)) {
+        struct req_hdr hdr;
+        if (req_hdr_get(&hdr, buf, ((uint8_t *)buf) + sz, comdbg_flags) == NULL) {
+            logmsg(LOGMSG_ERROR, "%s:failed to unpack req header\n", __func__);
+            return 1;
+        }
+        if (hdr.opcode != OP_DBINFO && hdr.opcode != OP_DBINFO2) {
+            logmsg(LOGMSG_ERROR, "Rejecting tagged request %d %s on incoherent node\n", hdr.opcode, req2a(hdr.opcode));
+            return 1;
+        }
+    }
+
     // This will dispatch to a thread - it's not done inline
     rc = handle_buf_main2(thedb, NULL, p_slock->bigbuf, (uint8_t *)p_slock->bigbuf + 1024 * 64, 0, clnt->origin,
                           clnt->last_pid, clnt->argv0, NULL, REQ_SQLLEGACY, p_slock, luxref, 0, NULL, 0, comdbg_flags,
@@ -539,16 +536,16 @@ static void dispatch_waiting_client(int fd, short what, void *data)
     struct timeval end, diff;
     gettimeofday(&end, NULL);
     timersub(&end, &d->start, &diff);
+    free_dispatch_sql_arg(d);
     if (!bdb_try_am_i_coherent(thedb->bdb_env)) {
         logmsg(LOGMSG_DEBUG, "%s: new query on incoherent node, dropping socket fd:%d\n", __func__, appdata->fd);
-        newsql_cleanup(appdata);
+        free_newsql_appdata_evbuffer(appdata);
     } else if (dispatch_client(appdata) == 0) {
         logmsg(LOGMSG_USER, "%s: waited %lds.%dms for election fd:%d\n", __func__, diff.tv_sec, (int)diff.tv_usec / 1000, appdata->fd);
         sql_wait_for_leader(appdata->writer, NULL);
     } else {
-        newsql_cleanup(appdata);
+        free_newsql_appdata_evbuffer(appdata);
     }
-    free_dispatch_sql_arg(d);
 }
 
 static void do_dispatch_waiting_clients(int fd, short what, void *data)
@@ -619,20 +616,20 @@ static void timed_out_waiting_for_leader(struct sqlclntstate *clnt)
     logmsg(LOGMSG_USER, "%s: query timeout waiting for election waited:%lds fd:%d\n",
            __func__, diff.tv_sec, appdata->fd);
     free_dispatch_sql_arg(d);
-    newsql_cleanup(appdata);
+    free_newsql_appdata_evbuffer(appdata);
 }
 
 static void wait_for_leader(struct newsql_appdata_evbuffer *appdata, newsql_loop_result incoherent)
 {
     if (incoherent == NEWSQL_INCOHERENT) {
         logmsg(LOGMSG_DEBUG, "%s: new query on incoherent node, dropping socket fd:%d\n", __func__, appdata->fd);
-        newsql_cleanup(appdata);
+        free_newsql_appdata_evbuffer(appdata);
         return;
     }
     struct dispatch_sql_arg *d = calloc(1, sizeof(struct dispatch_sql_arg));
     d->appdata = appdata;
     d->thd = pthread_self();
-    d->ev = std_priority_event_new(appdata->base, -1, EV_TIMEOUT | EV_PERSIST, dispatch_sql, appdata);
+    d->ev = event_new(appdata->base, -1, EV_TIMEOUT | EV_PERSIST, dispatch_sql, appdata);
     Pthread_mutex_lock(&dispatch_lk);
     if (bdb_try_am_i_coherent(thedb->bdb_env)) {
         /* check again under lock to prevent race with concurrent leader-upgrade */
@@ -640,7 +637,7 @@ static void wait_for_leader(struct newsql_appdata_evbuffer *appdata, newsql_loop
         event_free(d->ev);
         free(d);
         if (dispatch_client(appdata) != 0) {
-            newsql_cleanup(appdata);
+            free_newsql_appdata_evbuffer(appdata);
         }
         return;
     }
@@ -744,8 +741,8 @@ static void process_query(struct newsql_appdata_evbuffer *appdata)
             goto err;
         }
     } else if (dispatch_client(appdata) != 0) {
-err:    newsql_cleanup(appdata);
-}
+err:    free_newsql_appdata_evbuffer(appdata);
+    }
 }
 
 static void process_disttxn(struct newsql_appdata_evbuffer *appdata, CDB2DISTTXN *disttxn)
@@ -857,7 +854,7 @@ sendresponse:
 static void process_cdb2query(struct newsql_appdata_evbuffer *appdata, CDB2QUERY *query)
 {
     if (!query) {
-        newsql_cleanup(appdata);
+        free_newsql_appdata_evbuffer(appdata);
         return;
     }
     CDB2DISTTXN *disttxn = query->disttxn;
@@ -945,7 +942,7 @@ static void newsql_accept_ssl_error(void *data)
 {
     struct newsql_appdata_evbuffer *appdata = data;
     write_response(&appdata->clnt, RESPONSE_ERROR, "Client certificate authentication failed", CDB2ERR_CONNECT_ERROR);
-    newsql_cleanup(appdata);
+    free_newsql_appdata_evbuffer(appdata);
 }
 
 static void newsql_accept_ssl_success(void *data)
@@ -984,7 +981,7 @@ static void process_ssl_request(struct newsql_appdata_evbuffer *appdata)
     return;
 
 cleanup:
-    newsql_cleanup(appdata);
+    free_newsql_appdata_evbuffer(appdata);
 }
 
 static const char *header_type_str(int type)
@@ -1006,7 +1003,7 @@ static void process_newsql_payload(struct newsql_appdata_evbuffer *appdata, CDB2
     struct sqlclntstate *clnt = &appdata->clnt;
     rem_lru_evbuffer(clnt); /* going to work; not eligible for shutdown */
     if (clnt->evicted_appsock) { /* check after removing ourselves from lru */
-        newsql_cleanup(appdata);
+        free_newsql_appdata_evbuffer(appdata);
         return;
     }
     switch (appdata->hdr.type) {
@@ -1015,7 +1012,7 @@ static void process_newsql_payload(struct newsql_appdata_evbuffer *appdata, CDB2
         break;
     case CDB2_REQUEST_TYPE__RESET:
         if (clnt->admin) {
-            newsql_cleanup(appdata);
+            free_newsql_appdata_evbuffer(appdata);
         } else {
             newsql_reset_evbuffer(appdata);
             evtimer_once(appdata->base, rd_hdr, appdata);
@@ -1026,7 +1023,7 @@ static void process_newsql_payload(struct newsql_appdata_evbuffer *appdata, CDB2
         break;
     default:
         logmsg(LOGMSG_ERROR, "%s bad type:%d fd:%d\n", __func__, appdata->hdr.type, appdata->fd);
-        newsql_cleanup(appdata);
+        free_newsql_appdata_evbuffer(appdata);
         break;
     }
 }
@@ -1039,7 +1036,7 @@ static void rd_payload(int dummyfd, short what, void *arg)
         goto payload;
     }
     if (rd_evbuffer(appdata) <= 0 && (what & EV_READ)) {
-        newsql_cleanup(appdata);
+        free_newsql_appdata_evbuffer(appdata);
         return;
     }
     if (evbuffer_get_length(appdata->rd_buf) < appdata->hdr.length) {
@@ -1051,7 +1048,7 @@ payload:
         int len = appdata->hdr.length;
         void *data = evbuffer_pullup(appdata->rd_buf, len);
         if (data == NULL || (query = cdb2__query__unpack(&pb_alloc, len, data)) == NULL) {
-            newsql_cleanup(appdata);
+            free_newsql_appdata_evbuffer(appdata);
             return;
         }
         evbuffer_drain(appdata->rd_buf, len);
@@ -1067,7 +1064,7 @@ static void rd_hdr(int dummyfd, short what, void *arg)
         goto hdr;
     }
     if (rd_evbuffer(appdata) <= 0 && (what & EV_READ)) {
-        newsql_cleanup(appdata);
+        free_newsql_appdata_evbuffer(appdata);
         return;
     }
     if (evbuffer_get_length(appdata->rd_buf) < sizeof(struct newsqlheader)) {
@@ -1099,7 +1096,7 @@ static void *newsql_destroy_stmt_evbuffer(struct sqlclntstate *clnt, void *arg)
 static int newsql_close_evbuffer(struct sqlclntstate *clnt)
 {
     struct newsql_appdata_evbuffer *appdata = clnt->appdata;
-    newsql_cleanup(appdata);
+    free_newsql_appdata_evbuffer(appdata);
     return 0;
 }
 
@@ -1132,7 +1129,7 @@ static int newsql_read_evbuffer(struct sqlclntstate *clnt, void *b, int l, int n
     struct debug_cmd cmd;
     cmd.appdata = appdata;
     cmd.need = need;
-    cmd.ev = std_priority_event_new(wrbase, appdata->fd, EV_READ, debug_cmd_cb, &cmd);
+    cmd.ev = event_new(wrbase, appdata->fd, EV_READ, debug_cmd_cb, &cmd);
     add_rd_event(appdata, cmd.ev, NULL);
     event_base_dispatch(wrbase);
     event_free(cmd.ev);
@@ -1354,8 +1351,8 @@ static void newsql_setup_clnt_evbuffer(int fd, short what, void *data)
     appdata->local = local;
     appdata->fd = arg->fd;
     appdata->rd_buf = arg->rd_buf;
-    appdata->rd_hdr_ev = std_priority_event_new(appdata->base, arg->fd, EV_READ, rd_hdr, appdata);
-    appdata->rd_payload_ev = std_priority_event_new(appdata->base, arg->fd, EV_READ, rd_payload, appdata);
+    appdata->rd_hdr_ev = event_new(appdata->base, arg->fd, EV_READ, rd_hdr, appdata);
+    appdata->rd_payload_ev = event_new(appdata->base, arg->fd, EV_READ, rd_payload, appdata);
     struct sqlwriter_arg sqlwriter_arg = {
         .fd = arg->fd,
         .clnt = clnt,
@@ -1421,8 +1418,9 @@ static void *gethostname_fn(void *arg)
     }
 }
 
-static void gethostname_enqueue(struct appsock_handler_arg *arg)
+static void gethostname_enqueue(int fd, short what, void *data)
 {
+    struct appsock_handler_arg *arg = data;
     gettimeofday(&arg->start, NULL);
     Pthread_mutex_lock(&gethostname_lk);
     TAILQ_INSERT_TAIL(&gethostname_list, arg, entry);
@@ -1431,26 +1429,12 @@ static void gethostname_enqueue(struct appsock_handler_arg *arg)
     Pthread_mutex_unlock(&gethostname_lk);
 }
 
-static void handle_newsql_request_evbuffer(int dummyfd, short what, void *data)
-{
-    struct appsock_handler_arg *arg = data;
-    arg->admin = 0;
-    gethostname_enqueue(arg);
-}
-
-static void handle_newsql_admin_request_evbuffer(int dummyfd, short what, void *data)
-{
-    struct appsock_handler_arg *arg = data;
-    arg->admin = 1;
-    gethostname_enqueue(arg);
-}
-
 static int newsql_init(void *arg)
 {
     dispatch_base = get_dispatch_event_base();
     Pthread_create(&gethostname_thd, NULL, gethostname_fn, NULL);
-    add_appsock_handler("newsql\n", handle_newsql_request_evbuffer);
-    add_appsock_handler("@newsql\n", handle_newsql_admin_request_evbuffer);
+    add_appsock_handler("newsql\n", gethostname_enqueue);
+    add_appsock_handler("@newsql\n", gethostname_enqueue);
     return 0;
 }
 

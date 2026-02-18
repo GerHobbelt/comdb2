@@ -40,10 +40,11 @@
 #define TRANLOG_COLUMN_LOG          9
 #define TRANLOG_COLUMN_TXNID        10
 #define TRANLOG_COLUMN_UTXNID       11
-#define TRANLOG_COLUMN_MAXUTXNID    12
-#define TRANLOG_COLUMN_CHILDUTXNID  13
-#define TRANLOG_COLUMN_LSN_FILE     14 /* Useful for sorting records by LSN */
-#define TRANLOG_COLUMN_LSN_OFFSET   15
+#define TRANLOG_COLUMN_LOGCGEN      12
+#define TRANLOG_COLUMN_MAXUTXNID    13
+#define TRANLOG_COLUMN_CHILDUTXNID  14
+#define TRANLOG_COLUMN_LSN_FILE     15 /* Useful for sorting records by LSN */
+#define TRANLOG_COLUMN_LSN_OFFSET   16
 
 extern int gbl_apprec_gen;
 int gbl_tranlog_default_timeout = 30;
@@ -69,6 +70,7 @@ struct tranlog_cursor {
   int startAppRecGen;
   int starttime;
   int timeout;
+  int invalidRecord;
   DB_LOGC *logc;             /* Log Cursor */
   DBT data;
 };
@@ -84,7 +86,7 @@ static int tranlogConnect(
   int rc;
 
   rc = sqlite3_declare_vtab(db,
-     "CREATE TABLE x(minlsn hidden,maxlsn hidden,flags hidden,timeout hidden,blocklsn hidden,lsn,rectype integer,generation integer,timestamp integer,payload,txnid integer,utxnid integer,maxutxnid hidden, childutxnid hidden, lsnfile hidden, lsnoffset hidden)");
+     "CREATE TABLE x(minlsn hidden,maxlsn hidden,flags hidden,timeout hidden,blocklsn hidden,lsn,rectype integer,generation integer,timestamp integer,payload,txnid integer,utxnid integer,logcgen integer, maxutxnid hidden, childutxnid hidden, lsnfile hidden, lsnoffset hidden)");
   if( rc==SQLITE_OK ){
     pNew = *ppVtab = sqlite3_malloc( sizeof(*pNew) );
     if( pNew==0 ) return SQLITE_NOMEM;
@@ -153,6 +155,11 @@ static int tranlogNext(sqlite3_vtab_cursor *cur)
   DB_LSN durable_lsn = {0};
   uint32_t durable_gen=0, rc, getflags;
   bdb_state_type *bdb_state = thedb->bdb_env;
+
+  if (pCur->invalidRecord) {
+      pCur->hitLast = 1;
+      return SQLITE_OK;
+  }
 
   if (pCur->notDurable || pCur->hitLast)
       return SQLITE_OK;
@@ -252,9 +259,13 @@ static int tranlogNext(sqlite3_vtab_cursor *cur)
       }
        
       if (getflags != DB_NEXT && getflags != DB_PREV) {
-          logmsg(LOGMSG_ERROR, "%s line %d did not expect logc->get to fail with flag: %d."
-                               "got rc %d\n",
-                  __func__, __LINE__, getflags, rc);
+          if (pCur->flags & TRANLOG_FLAGS_SENTINEL) {
+              /* Return sentinel record with LSN {-1:-1} */
+              pCur->curLsn.file = pCur->curLsn.offset = -1;
+              pCur->invalidRecord = 1;
+              pCur->iRowid++;
+              return SQLITE_OK;
+          }
           return SQLITE_INTERNAL;
       }
 
@@ -577,6 +588,7 @@ static int tranlogColumn(
   int64_t timestamp = 0;
   u_int32_t txnid = 0;
   u_int64_t utxnid = 0;
+  int64_t logcgen = -1;
   u_int64_t maxutxnid = 0;
   u_int64_t childutxnid = 0;
 
@@ -665,7 +677,9 @@ static int tranlogColumn(
         }
         break;
     case TRANLOG_COLUMN_TXNID:
-        LOGCOPY_32(&txnid, &((char *) pCur->data.data)[4]); 
+        if (pCur->data.data) {
+            LOGCOPY_32(&txnid, &((char *) pCur->data.data)[4]); 
+        }
         sqlite3_result_int64(ctx, txnid);
         break;
     case TRANLOG_COLUMN_UTXNID:
@@ -678,6 +692,12 @@ static int tranlogColumn(
             }
         }
         sqlite3_result_null(ctx);
+        break;
+    case TRANLOG_COLUMN_LOGCGEN:
+        if (pCur->openCursor) {
+            logcgen = pCur->logc->log_cursor_gen;
+        }
+        sqlite3_result_int64(ctx, logcgen);
         break;
     case TRANLOG_COLUMN_TIMESTAMP:
         if (pCur->data.data)
@@ -717,7 +737,11 @@ static int tranlogColumn(
         }
         break;
     case TRANLOG_COLUMN_LOG:
-        sqlite3_result_blob(ctx, pCur->data.data, pCur->data.size, NULL);
+        if (pCur->data.data) {
+            sqlite3_result_blob(ctx, pCur->data.data, pCur->data.size, NULL);
+        } else {
+            sqlite3_result_null(ctx);
+        }
         break;
     case TRANLOG_COLUMN_CHILDUTXNID:
         if (pCur->data.data)

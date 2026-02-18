@@ -45,6 +45,7 @@
 #include "printformats.h"
 #include "phys_rep.h"
 #include "phys_rep_lsn.h"
+#include "truncate_log.h"
 #include <compat.h>
 #include "str0.h"
 #include <thrman.h>
@@ -4317,9 +4318,20 @@ int bdb_am_i_coherent(bdb_state_type *bdb_state)
 int bdb_try_am_i_coherent(bdb_state_type *bdb_state)
 {
     int coherent = 0;
+    int isphysrep = gbl_is_physical_replicant;
 
     if (bdb_state->parent)
         bdb_state = bdb_state->parent;
+
+    if (isphysrep) {
+        /* If this is a physrep and log truncation is in progress,
+         * we must be a standalone installation or a physrep master.
+         * These are always coherent. */
+        int rc = truncate_trylock();
+        if (rc != 0) {
+            return 1;
+        }
+    }
 
     /*
      * If we cannot get the bdb-lock, that means the lock is desired,
@@ -4329,6 +4341,10 @@ int bdb_try_am_i_coherent(bdb_state_type *bdb_state)
     if (BDB_TRYREADLOCK("bdb_am_i_coherent") == 0) {
         coherent = bdb_am_i_coherent_int(bdb_state);
         BDB_RELLOCK();
+    }
+
+    if (isphysrep) {
+        truncate_unlock();
     }
 
     return coherent;
@@ -5391,8 +5407,6 @@ void send_downgrade_and_lose(bdb_state_type *bdb_state)
 extern int gbl_dump_locks_on_repwait;
 extern int gbl_dump_sql_on_repwait_sec;
 extern int gbl_lock_get_list_start;
-int bdb_clean_pglogs_queues(bdb_state_type *bdb_state, DB_LSN lsn,
-                            int truncate);
 extern int gbl_2pc;
 void disttxn_timer(void);
 
@@ -5507,11 +5521,6 @@ void *watcher_thread(void *arg)
         stopped_count = 0;
 
         BDB_READLOCK("watcher_thread");
-
-        if (!gbl_new_snapisol_asof) {
-            DB_LSN lsn = {0};
-            bdb_clean_pglogs_queues(bdb_state, lsn, 0);
-        }
 
         if (bdb_state->attr->coherency_lease &&
             !bdb_state->coherency_lease_thread) {

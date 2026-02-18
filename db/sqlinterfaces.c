@@ -1500,9 +1500,7 @@ static int retrieve_snapshot_info(char *sql, char *tzname)
                             return -1;
                         } else {
                             long long lcl_ret = flibc_ntohll(ret);
-                            if ((gbl_new_snapisol_asof || gbl_modsnap_asof) &&
-                                bdb_is_timestamp_recoverable(thedb->bdb_env,
-                                                             lcl_ret) <= 0) {
+                            if (gbl_modsnap_asof && bdb_is_timestamp_recoverable(thedb->bdb_env, lcl_ret) <= 0) {
                                 logmsg(LOGMSG_ERROR,
                                        "No log file to maintain "
                                        "snapshot epoch %lld\n",
@@ -5258,6 +5256,9 @@ void _free_set_commands(struct sqlclntstate *clnt)
 
 void cleanup_clnt(struct sqlclntstate *clnt)
 {
+    if(clnt->evicted_appsock) {
+        ATOMIC_ADD32(evicted_appsock_conns, -1);
+    }
     if (clnt->ctrl_sqlengine == SQLENG_INTRANS_STATE) {
         handle_sql_intrans_unrecoverable_error(clnt);
     }
@@ -6736,7 +6737,10 @@ static int close_lru_evbuffer_int(struct sqlclntstate *self)
     rem_lru_evbuffer_int(clnt);
     int fd = get_fileno(clnt);
     if (fd != -1) shutdown(fd, SHUT_RDWR);
-    if (self == NULL) clnt->evicted_appsock = 1;
+    if (self == NULL) {
+        clnt->evicted_appsock = 1;
+        ATOMIC_ADD32(evicted_appsock_conns, 1);
+    }
     return 0;
 }
 

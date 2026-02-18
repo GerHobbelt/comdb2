@@ -168,6 +168,7 @@ struct cdb2_hndl {
     int is_hasql;
     int sent_client_info;
     void *user_arg;
+    long long max_call_time;
     int api_call_timeout;
     int connect_timeout;
     int comdb2db_timeout;
@@ -238,7 +239,6 @@ struct cdb2_hndl {
     int protobuf_size;
     int protobuf_offset;
     ProtobufCAllocator *allocator;
-    int auto_consume_timeout_ms;
     int max_auto_consume_rows;
     struct cdb2_hndl *fdb_hndl;
     int is_child_hndl;
