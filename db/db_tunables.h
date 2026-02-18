@@ -232,12 +232,6 @@ REGISTER_TUNABLE("disable_inplace_blobs", "Disables 'enable_inplace_blobs'",
 REGISTER_TUNABLE("disable_lowpri_snapisol", "Disables 'enable_lowpri_snapisol'",
                  TUNABLE_BOOLEAN, &gbl_lowpri_snapisol_sessions,
                  INVERSE_VALUE | READONLY | NOARG, NULL, NULL, NULL, NULL);
-/*
-REGISTER_TUNABLE("disable_new_snapshot",
-                 "Disables 'enable_new_snapshot'", TUNABLE_BOOLEAN,
-                 &gbl_new_snapisol, INVERSE_VALUE | READONLY | NOARG, NULL,
-                 NULL, NULL, NULL);
-*/
 REGISTER_TUNABLE("disable_osql_blob_optimization",
                  "Disables 'enable_osql_blob_optimization'", TUNABLE_BOOLEAN,
                  &gbl_osql_blob_optimization, INVERSE_VALUE | READONLY | NOARG,
@@ -461,22 +455,6 @@ REGISTER_TUNABLE("enable_lowpri_snapisol",
                  "state. (Default: off)",
                  TUNABLE_BOOLEAN, &gbl_lowpri_snapisol_sessions,
                  READONLY | NOARG, NULL, NULL, NULL, NULL);
-
-/*
-REGISTER_TUNABLE("enable_new_snapshot",
-                 "Enable new SNAPSHOT implementation. (Default: off)",
-                 TUNABLE_BOOLEAN, &gbl_new_snapisol, READONLY | NOARG, NULL,
-                 NULL, NULL, NULL);
-REGISTER_TUNABLE(
-    "enable_new_snapshot_asof",
-    "Enable new BEGIN TRANSACTION AS OF implementation. (Default: off)",
-    TUNABLE_BOOLEAN, &gbl_new_snapisol_asof, READONLY | NOARG, NULL, NULL, NULL,
-    NULL);
-REGISTER_TUNABLE("enable_new_snapshot_logging",
-                 "Enable alternate logging scheme. (Default: off)",
-                 TUNABLE_BOOLEAN, &gbl_new_snapisol_logging, READONLY | NOARG,
-                 NULL, NULL, NULL, NULL);
-*/
 REGISTER_TUNABLE("enable_osql_blob_optimization",
                  "Replicant tracks which columns are modified in a transaction "
                  "to allow blob updates to be ommitted if possible. (Default: "
@@ -511,11 +489,6 @@ REGISTER_TUNABLE("enable_serial_isolation",
                  "the database. (Default: off)",
                  TUNABLE_BOOLEAN, &gbl_serializable, NOARG | READONLY, NULL, NULL, NULL,
                  NULL);
-REGISTER_TUNABLE("set_snapshot_impl",
-                 "Changes the default snapshot implementation "
-                 "*without enabling snapshot* (default 'modsnap')",
-                 TUNABLE_ENUM, &gbl_snap_impl, READEARLY | READONLY,
-                 snapshot_impl_value, NULL, snapshot_impl_update, NULL);
 REGISTER_TUNABLE("use_current_lsn_for_non_snapshot",
                  "comdb2_snapshot_lsn provide current LSN if not using snapshot isolation. (Default: off)",
                  TUNABLE_BOOLEAN, &gbl_use_current_lsn_for_non_snapshot, INTERNAL | EXPERIMENTAL, NULL, NULL, NULL,
@@ -1959,17 +1932,17 @@ REGISTER_TUNABLE("fail_to_create_default_cons",
                  "(Default: off)",
                  TUNABLE_BOOLEAN, &gbl_fail_to_create_default_cons,
                  INTERNAL, NULL, NULL, NULL, NULL);
-REGISTER_TUNABLE("flush_log_at_checkpoint",
-                 "Replicants flush the log at checkpoint records.  "
-                 "(Default: on)",
-                 TUNABLE_BOOLEAN, &gbl_flush_log_at_checkpoint,
-                 EXPERIMENTAL | INTERNAL, NULL, NULL, NULL, NULL);
+
+REGISTER_TUNABLE("debug_block_comdb2ar", "Block comdb2ar while true.  (Default: off)", TUNABLE_BOOLEAN,
+                 &gbl_debug_block_comdb2ar, EXPERIMENTAL | INTERNAL, NULL, NULL, NULL, NULL);
+
+REGISTER_TUNABLE("debug_pause_delete_files", "Pause delete files thread.  (Default: off)", TUNABLE_BOOLEAN,
+                 &gbl_debug_pause_delete_files, EXPERIMENTAL | INTERNAL, NULL, NULL, NULL, NULL);
 
 REGISTER_TUNABLE("verbose_set_sc_in_progress",
                  "Prints a line of trace when sc_in_progress is set.  "
                  "(Default: off)",
-                 TUNABLE_BOOLEAN, &gbl_verbose_set_sc_in_progress,
-                 EXPERIMENTAL | INTERNAL, NULL, NULL, NULL, NULL);
+                 TUNABLE_BOOLEAN, &gbl_verbose_set_sc_in_progress, EXPERIMENTAL | INTERNAL, NULL, NULL, NULL, NULL);
 
 REGISTER_TUNABLE("legacy_schema", "Only allow legacy compatible csc2 schema",
                  TUNABLE_BOOLEAN, &gbl_legacy_schema,
@@ -2577,6 +2550,10 @@ REGISTER_TUNABLE("legacy_verbose", "Log all legacy (opcode+old sql) requests (de
 REGISTER_TUNABLE("iam_dbname",
                  "override dbname for IAM",
                  TUNABLE_STRING, &gbl_iam_dbname, READEARLY | READONLY, NULL,
+                 NULL, NULL, NULL);
+REGISTER_TUNABLE("iam_base_bri",
+                 "base resource identifier for IAM",
+                 TUNABLE_STRING, &gbl_iam_base_bri, READEARLY | READONLY, NULL,
                  NULL, NULL, NULL);
 REGISTER_TUNABLE("queue_nonodh_scan_limit", "For comdb2_queues, stop queue scan at this depth (Default: 10000)", TUNABLE_INTEGER, &gbl_nonodh_queue_scan_limit, 0, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("always_request_log_req", "Always request the next log record on replicant if there is a gap (default: off)", TUNABLE_BOOLEAN, &gbl_always_request_log_req, 0, NULL, NULL, NULL, NULL);

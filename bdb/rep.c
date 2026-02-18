@@ -1473,12 +1473,10 @@ static void *add_thread_int(bdb_state_type *bdb_state, int add_delay)
         bdb_state = bdb_state->parent;
 
     if (bdb_state->repinfo->master_host != bdb_state->repinfo->myhost) {
-        logmsg(LOGMSG_USER, "%s: not-adding: master-hode=%s myhost=%s\n",
-               __func__, bdb_state->repinfo->master_host,
+        logmsg(LOGMSG_USER, "%s: not-adding: master-node=%s myhost=%s\n", __func__, bdb_state->repinfo->master_host,
                bdb_state->repinfo->myhost);
         goto done;
     } else if (gbl_is_physical_replicant == 1) {
-        logmsg(LOGMSG_USER, "physrep: %s:%d: Not inserting a dummy record\n", __func__, __LINE__);
         goto done;
     }
 
@@ -5437,6 +5435,9 @@ void bdb_dump_threads_and_maybe_abort(bdb_state_type *bdb_state, int watchdog,
     if (fatal) abort();
 }
 
+int send_rep_log_req(DB_ENV *dbenv, char *master_eid, DB_LSN *startlsn, DB_LSN *maxlsn, int flags, const char *func,
+                     int line);
+
 void *watcher_thread(void *arg)
 {
     bdb_state_type *bdb_state;
@@ -5578,13 +5579,9 @@ void *watcher_thread(void *arg)
             if (gbl_nudge_replication_when_idle > 0 &&
                 bdb_state->dbenv->get_rep_lsns(bdb_state->dbenv, &next_lsn, &gap_lsn, &nrecs) == 0) {
                 if (nrecs < gbl_nudge_replication_when_idle && !IS_ZERO_LSN(gap_lsn)) {
-                    DB_LSN tmp_lsn = {0};
-                    DBT max_lsn_dbt = {0};
-                    LOGCOPY_TOLSN(&tmp_lsn, &gap_lsn);
-                    max_lsn_dbt.data = &tmp_lsn;
-                    max_lsn_dbt.size = sizeof(tmp_lsn); 
                     logmsg(LOGMSG_INFO, "poking replication: asking for %u:%u gap end at %u:%u\n", next_lsn.file, next_lsn.offset, gap_lsn.file, gap_lsn.offset);
-                    __rep_send_message(bdb_state->dbenv, bdb_state->repinfo->master_host, REP_LOG_REQ, &next_lsn, &max_lsn_dbt, 0, NULL);
+                    send_rep_log_req(bdb_state->dbenv, bdb_state->repinfo->master_host, &next_lsn, &gap_lsn, 0,
+                                     __func__, __LINE__);
                 }
             }
         }
@@ -5697,6 +5694,7 @@ void *watcher_thread(void *arg)
         if (bdb_state->caught_up) {
             /* periodically send info too all nodes about our curresnt LSN and
                the current logfile we are on */
+            bdb_set_seqnum(bdb_state);
             send_myseqnum_to_all(bdb_state, 0);
         }
 

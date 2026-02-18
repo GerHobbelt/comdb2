@@ -158,6 +158,8 @@ struct cdb2_hndl {
     int num_set_commands;
     int num_set_commands_sent;
     int is_read;
+    int is_invalid;
+    int is_rejected;
     unsigned long long rows_read;
     int read_intrans_results;
     int first_record_read;
@@ -200,6 +202,12 @@ struct cdb2_hndl {
     int sockpool_recv_timeoutms;
     int request_fp; /* 1 if requesting the fingerprint; 0 otherwise. */
     cdb2_event *events;
+    pid_t pid;
+    int got_dbinfo;
+
+    /* per handle iaaap::IIdentity */
+    const void *identity;
+
     // Protobuf allocator data used only for row data i.e. lastresponse
     ProtobufCAllocator s_allocator;
     void *protobuf_data;

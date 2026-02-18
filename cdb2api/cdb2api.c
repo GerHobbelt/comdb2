@@ -80,6 +80,7 @@ static char CDB2DBCONFIG_NOBBENV[512] = "/opt/bb/etc/cdb2/config/comdb2db.cfg";
 
 /* The real path is COMDB2_ROOT + CDB2DBCONFIG_NOBBENV_PATH  */
 static char CDB2DBCONFIG_NOBBENV_PATH[] = "/etc/cdb2/config.d/"; /* READ-ONLY */
+static char CDB2DBCONFIG_PKG_PATH[64] = "/bb/etc/cdb2/config.d/";
 
 static char CDB2DBCONFIG_TEMP_BB_BIN[512] = "/bb/bin/comdb2db.cfg";
 
@@ -98,6 +99,12 @@ static int cdb2_comdb2dbname_set_from_env = 0;
 #endif
 static char cdb2_dnssuffix[255] = QUOTE(CDB2_DNS_SUFFIX);
 static int cdb2_dnssuffix_set_from_env = 0;
+
+#ifndef CDB2_BMS_SUFFIX
+#define CDB2_BMS_SUFFIX
+#endif
+static char cdb2_bmssuffix[128] = QUOTE(CDB2_BMS_SUFFIX);
+static int cdb2_bmssuffix_set_from_env = 0;
 
 static char cdb2_machine_room[16] = "";
 static int cdb2_machine_room_set_from_env = 0;
@@ -138,18 +145,14 @@ static int cdb2_tcpbufsz_set_from_env = 0;
 
 static int CDB2_PROTOBUF_SIZE = 0;
 static int cdb2_protobuf_size_set_from_env = 0;
-static int cdb2_use_bmsd = 0; // TODO: enable at some point
+static int cdb2_use_bmsd = 1;
 static int cdb2_use_bmsd_set_from_env = 0;
 static int cdb2_comdb2db_fallback = 1;
 static int cdb2_comdb2db_fallback_set_from_env = 0;
-
-static int cdb2cfg_override = 0;
+static int cdb2_use_optional_identity = 1;
+static int cdb2_use_optional_identity_set_from_env = 0;
 
 static int CDB2_REQUEST_FP = 0;
-
-/* Request host name of a connection obtained from sockpool */
-static int get_hostname_from_sockpool_fd = 1;
-static int cdb2_get_hostname_from_sockpool_fd_set_from_env = 0;
 
 static void *cdb2_protobuf_alloc(void *allocator_data, size_t size)
 {
@@ -204,6 +207,8 @@ static int local_connection_cache_use_sbuf_envvar = 0;
 
 static int connection_cache_entries = 0;
 
+int cdb2_use_ftruncate = 0;
+static int cdb2_use_ftruncate_set_from_env = 0;
 static int cdb2_use_env_vars = 1;
 static int cdb2_install_set_from_env = 0;
 static int cdb2_uninstall_set_from_env = 0;
@@ -214,10 +219,21 @@ struct local_connection_cache_list local_connection_cache;
 struct local_connection_cache_list free_local_connection_cache;
 typedef struct local_connection_cache_list local_connection_cache_list;
 
+static int cdb2cfg_override = 0;
 static int default_type_override_env = 0;
 
-static int iam_identity = 0;
+static int connect_host_on_reject = 1;
+static int cdb2_connect_host_on_reject_set_from_env = 0;
+static int iam_identity = 1; /* on by default */
 static int cdb2_iam_identity_set_from_env = 0;
+
+/* Skip dbinfo query if sockpool provides connection */
+static int get_dbinfo = 0;
+static int cdb2_get_dbinfo_set_from_env = 0;
+
+/* Request host name of a connection obtained from sockpool */
+static int get_hostname_from_sockpool_fd = 1;
+static int cdb2_get_hostname_from_sockpool_fd_set_from_env = 0;
 
 #define CDB2_ALLOW_PMUX_ROUTE_DEFAULT 0
 static int cdb2_allow_pmux_route = CDB2_ALLOW_PMUX_ROUTE_DEFAULT;
@@ -264,6 +280,8 @@ static int cdb2_gbl_event_version;
 static cdb2_event *cdb2_next_callback(cdb2_hndl_tp *, cdb2_event_type, cdb2_event *);
 static void *cdb2_invoke_callback(cdb2_hndl_tp *, cdb2_event *, int, ...);
 static int refresh_gbl_events_on_hndl(cdb2_hndl_tp *);
+static int cdb2_get_dbhosts(cdb2_hndl_tp *);
+static void hndl_set_sbuf(cdb2_hndl_tp *, SBUF2 *);
 static int send_reset(SBUF2 *sb, int localcache);
 
 static pthread_once_t init_once = PTHREAD_ONCE_INIT;
@@ -279,6 +297,111 @@ static int cdb2_add_ssl_session(cdb2_hndl_tp *hndl);
 static pthread_mutex_t cdb2_cfg_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static void reset_sockpool(void);
+
+#ifdef CDB2API_TEST
+#include "cdb2api_test.h"
+#define MAKE_CDB2API_TEST_SWITCH(name)                                                                                 \
+    static int name;                                                                                                   \
+    void set_##name(int num)                                                                                           \
+    {                                                                                                                  \
+        name = num;                                                                                                    \
+    }
+MAKE_CDB2API_TEST_SWITCH(fail_dbhosts_invalid_response)
+MAKE_CDB2API_TEST_SWITCH(fail_dbhosts_bad_response)
+MAKE_CDB2API_TEST_SWITCH(fail_dbhosts_cant_read_response)
+MAKE_CDB2API_TEST_SWITCH(fail_dbinfo_invalid_header)
+MAKE_CDB2API_TEST_SWITCH(fail_dbinfo_invalid_response)
+MAKE_CDB2API_TEST_SWITCH(fail_dbinfo_no_response)
+MAKE_CDB2API_TEST_SWITCH(fail_next)
+MAKE_CDB2API_TEST_SWITCH(fail_read)
+MAKE_CDB2API_TEST_SWITCH(fail_reject)
+MAKE_CDB2API_TEST_SWITCH(fail_sb)
+MAKE_CDB2API_TEST_SWITCH(fail_send)
+MAKE_CDB2API_TEST_SWITCH(fail_sockpool)
+MAKE_CDB2API_TEST_SWITCH(fail_tcp)
+MAKE_CDB2API_TEST_SWITCH(fail_timeout_sockpool_recv)
+MAKE_CDB2API_TEST_SWITCH(fail_timeout_sockpool_send)
+MAKE_CDB2API_TEST_SWITCH(fail_ssl_negotiation_once)
+MAKE_CDB2API_TEST_SWITCH(fail_sslio_close_in_local_cache)
+
+#define MAKE_CDB2API_TEST_COUNTER(name)                                                                                \
+    static int name;                                                                                                   \
+    int get_##name(void)                                                                                               \
+    {                                                                                                                  \
+        return name;                                                                                                   \
+    }
+MAKE_CDB2API_TEST_COUNTER(num_get_dbhosts)
+MAKE_CDB2API_TEST_COUNTER(num_skip_dbinfo)
+MAKE_CDB2API_TEST_COUNTER(num_sockpool_fd)
+MAKE_CDB2API_TEST_COUNTER(num_sql_connects)
+MAKE_CDB2API_TEST_COUNTER(num_tcp_connects)
+MAKE_CDB2API_TEST_COUNTER(num_cache_lru_evicts)
+MAKE_CDB2API_TEST_COUNTER(num_cache_hits)
+MAKE_CDB2API_TEST_COUNTER(num_cache_misses)
+MAKE_CDB2API_TEST_COUNTER(num_sockpool_recv)
+MAKE_CDB2API_TEST_COUNTER(num_sockpool_send)
+MAKE_CDB2API_TEST_COUNTER(num_sockpool_recv_timeouts)
+MAKE_CDB2API_TEST_COUNTER(num_sockpool_send_timeouts)
+
+// The tunable value needs to be a string literal or have the lifetime
+// managed by the caller - I could strdup locally, but don't want to be
+// flagged by valgrind.
+#define MAKE_CDB2API_TEST_TUNABLE(name)                                                                                \
+    static char *cdb2api_test_##name;                                                                                  \
+    void set_cdb2api_test_##name(const char *value)                                                                    \
+    {                                                                                                                  \
+        cdb2api_test_##name = value;                                                                                   \
+    }
+MAKE_CDB2API_TEST_TUNABLE(comdb2db_cfg)
+MAKE_CDB2API_TEST_TUNABLE(dbname_cfg)
+
+int get_dbinfo_state(void)
+{
+    return get_dbinfo;
+}
+void set_dbinfo_state(int value)
+{
+    get_dbinfo = value;
+}
+
+void set_allow_pmux_route(int allow)
+{
+    cdb2_allow_pmux_route = allow;
+}
+
+void set_local_connections_limit(int lim)
+{
+    max_local_connection_cache_entries = lim;
+}
+
+static int sent_valid_identity = 0;
+static char sent_identity_principal[500] = {0};
+
+int sent_iam_identity(void)
+{
+    return sent_valid_identity;
+}
+char *sent_id_principal()
+{
+    return sent_identity_principal;
+}
+
+const char *get_default_cluster(void)
+{
+    return cdb2_default_cluster;
+}
+
+const char *get_default_cluster_hndl(cdb2_hndl_tp *hndl)
+{
+    return hndl->type;
+}
+
+void set_protobuf_size(int size)
+{
+    CDB2_PROTOBUF_SIZE = size;
+}
+
+#endif /* CDB2API_TEST */
 
 #define PROCESS_EVENT_CTRL_BEFORE(h, e, rc, callbackrc, ovwrrc)                \
     do {                                                                       \
@@ -377,7 +500,7 @@ static char *cdb2_type_str(int type)
                     __func__, __LINE__, ##args);                               \
     } while (0);
 
-static SBUF2 *sbuf2openread(const char *filename)
+SBUF2 *cdb2_sbuf2openread(const char *filename)
 {
     int fd;
     SBUF2 *s;
@@ -414,7 +537,7 @@ static char *proc_cmdline_getargv0(void)
     static char argv0[PATH_MAX];
 
     snprintf(procname, sizeof(procname), "/proc/self/cmdline");
-    SBUF2 *s = sbuf2openread(procname);
+    SBUF2 *s = cdb2_sbuf2openread(procname);
     if (s == NULL) {
         fprintf(stderr, "%s cannot open %s, %s\n", __func__, procname,
                 strerror(errno));
@@ -446,7 +569,11 @@ char *cdb2_getargv0(void)
 }
 
 static void sockpool_close_all(void);
-static void local_connection_cache_clear(int);
+#ifndef CDB2API_TEST
+static
+#endif
+    void
+    local_connection_cache_clear(int);
 
 static void atfork_prepare(void) {
     pthread_mutex_lock(&cdb2_sockpool_mutex);
@@ -545,6 +672,16 @@ static int process_env_var_str_on_off(const char *var, int *value, int *indicato
     return 1;
 }
 
+#ifdef CDB2API_TEST
+char cdb2dbconfig_singleconfig[511];
+int cdb2cfg_override_all_config_paths = 0;
+void set_cdb2api_test_single_cfg(const char *cfg_file)
+{
+    cdb2cfg_override_all_config_paths = 1;
+    strncpy(cdb2dbconfig_singleconfig, cfg_file, 511);
+}
+#endif
+
 static inline int get_char(SBUF2 *s, const char *buf, int *chrno)
 {
     int ch;
@@ -557,7 +694,7 @@ static inline int get_char(SBUF2 *s, const char *buf, int *chrno)
     return ch;
 }
 
-static int read_line(char *line, int maxlen, SBUF2 *s, const char *buf, int *chrno)
+int cdb2_read_line(char *line, int maxlen, SBUF2 *s, const char *buf, int *chrno)
 {
     int ch = get_char(s, buf, chrno);
     while (ch == ' ' || ch == '\n')
@@ -615,7 +752,25 @@ static void process_env_vars(void)
     }
 }
 
+#ifdef CDB2API_TEST
+void test_process_env_vars(void)
+{
+    process_env_vars();
+}
+
+int get_max_local_connection_cache_entries(void)
+{
+    return max_local_connection_cache_entries;
+}
+#endif
+
 static int init_once_has_run = 0;
+#ifdef CDB2API_TEST
+void reset_once(void)
+{
+    init_once_has_run = 0;
+}
+#endif
 
 static void do_init_once(void)
 {
@@ -724,8 +879,18 @@ static int recv_fd_int(int sockfd, void *data, size_t nbytes, int *fd_recvd, int
             pol.fd = sockfd;
             pol.events = POLLIN;
             pollrc = poll(&pol, 1, timeoutms);
+#ifdef CDB2API_TEST
+            if (fail_timeout_sockpool_recv) {
+                fail_timeout_sockpool_recv--;
+                num_sockpool_recv_timeouts++;
+                return PASSFD_TIMEOUT;
+            }
+#endif
 
             if (pollrc == 0) {
+#ifdef CDB2API_TEST
+                num_sockpool_recv_timeouts++;
+#endif
                 return PASSFD_TIMEOUT;
             } else if (pollrc == -1) {
                 /* error will be in errno */
@@ -801,6 +966,10 @@ static int recv_fd_int(int sockfd, void *data, size_t nbytes, int *fd_recvd, int
 #endif
     }
 
+#ifdef CDB2API_TEST
+    ++num_sockpool_recv;
+#endif
+
     return PASSFD_SUCCESS;
 }
 
@@ -852,7 +1021,17 @@ static int send_fd_to(int sockfd, const void *data, size_t nbytes,
             pol.fd = sockfd;
             pol.events = POLLOUT;
             pollrc = poll(&pol, 1, timeoutms);
+#ifdef CDB2API_TEST
+            if (fail_timeout_sockpool_send) {
+                fail_timeout_sockpool_send--;
+                num_sockpool_send_timeouts++;
+                return PASSFD_TIMEOUT;
+            }
+#endif
             if (pollrc == 0) {
+#ifdef CDB2API_TEST
+                num_sockpool_send_timeouts++;
+#endif
                 return PASSFD_TIMEOUT;
             } else if (pollrc == -1) {
                 /* error will be in errno */
@@ -865,11 +1044,15 @@ static int send_fd_to(int sockfd, const void *data, size_t nbytes,
             msg.msg_control = control_un.control;
             msg.msg_controllen = sizeof(control_un.control);
             msg.msg_flags = 0;
+
+            bzero(msg.msg_control, msg.msg_controllen);
+
             cmsgptr = CMSG_FIRSTHDR(&msg);
             cmsgptr->cmsg_len = CMSG_LEN(sizeof(int));
             cmsgptr->cmsg_level = SOL_SOCKET;
             cmsgptr->cmsg_type = SCM_RIGHTS;
-            *((int *)CMSG_DATA(cmsgptr)) = fd_to_send;
+
+            memcpy(CMSG_DATA(cmsgptr), &fd_to_send, sizeof(fd_to_send));
 #else
             msg.msg_accrights = (caddr_t)&fd_to_send;
             msg.msg_accrightslen = sizeof(int);
@@ -908,6 +1091,9 @@ static int send_fd_to(int sockfd, const void *data, size_t nbytes,
         cdata += rc;
         bytesleft -= rc;
     }
+#ifdef CDB2API_TEST
+    ++num_sockpool_send;
+#endif
 
     return PASSFD_SUCCESS;
 }
@@ -977,6 +1163,12 @@ static int cdb2_tcpresolve(const char *host, struct in_addr *in, int *port)
 static int lclconn(int s, const struct sockaddr *name, int namelen,
                    int timeoutms)
 {
+#ifdef CDB2API_TEST
+    if (fail_tcp) {
+        --fail_tcp;
+        return -1;
+    }
+#endif
     /* connect with timeout */
     struct pollfd pfd;
     int flags, rc;
@@ -1029,6 +1221,9 @@ static int lclconn(int s, const struct sockaddr *name, int namelen,
 static int cdb2_do_tcpconnect(struct in_addr in, int port, int myport,
                               int timeoutms)
 {
+#ifdef CDB2API_TEST
+    ++num_tcp_connects;
+#endif
     int sockfd, rc;
     int sendbuff;
     struct sockaddr_in tcp_srv_addr; /* server's Internet socket addr */
@@ -1311,13 +1506,15 @@ static char *get_dbhosts_from_env(const char *dbname)
     return getenv(COMDB2_CONFIG_DB_HOSTS);
 }
 
-static void parse_dbhosts_from_env(int *dbnum, int *num_hosts, char hosts[][CDB2HOSTNAME_LEN], const char *dbname)
+static void parse_dbhosts_from_env(int *dbnum, int *num_hosts, char hosts[][CDB2HOSTNAME_LEN], int *db_found,
+                                   const char *dbname)
 {
     char *db_info = get_dbhosts_from_env(dbname);
 
     if (db_info) {
         char *str = strdup(db_info);
         *num_hosts = 0; // overwrite hosts found in config files
+        *db_found = 1;
         char *tok = NULL;
         char *last = NULL;
         tok = strtok_r(str, " :,", &last);
@@ -1341,13 +1538,17 @@ static void parse_dbhosts_from_env(int *dbnum, int *num_hosts, char hosts[][CDB2
 static void read_comdb2db_environment_cfg(cdb2_hndl_tp *hndl, const char *comdb2db_name,
                                           char comdb2db_hosts[][CDB2HOSTNAME_LEN], int *num_hosts, int *comdb2db_num,
                                           const char *dbname, char db_hosts[][CDB2HOSTNAME_LEN], int *num_db_hosts,
-                                          int *dbnum)
+                                          int *dbnum, int *dbname_found, int *comdb2db_found)
 {
 
     pthread_mutex_lock(&cdb2_sockpool_mutex);
     if (!have_read_env) {
         // Do these once.
+        process_env_var_str_on_off("COMDB2_FEATURE_CONNECT_HOST_ON_REJECT", &connect_host_on_reject,
+                                   &cdb2_connect_host_on_reject_set_from_env);
         process_env_var_str_on_off("COMDB2_FEATURE_IAM_IDENTITY", &iam_identity, &cdb2_iam_identity_set_from_env);
+        process_env_var_str_on_off("COMDB2_FEATURE_USE_FTRUNCATE", &cdb2_use_ftruncate,
+                                   &cdb2_use_ftruncate_set_from_env);
         process_env_var_str("COMDB2_CONFIG_ROOM", (char *)&cdb2_machine_room, sizeof(cdb2_machine_room),
                             &cdb2_machine_room_set_from_env);
         process_env_var_int("COMDB2_CONFIG_PORTMUXPORT", &CDB2_PORTMUXPORT, &cdb2_portmuxport_set_from_env);
@@ -1356,6 +1557,8 @@ static void read_comdb2db_environment_cfg(cdb2_hndl_tp *hndl, const char *comdb2
         process_env_var_int("COMDB2_CONFIG_TCPBUFSZ", &cdb2_tcpbufsz, &cdb2_tcpbufsz_set_from_env);
         process_env_var_str("COMDB2_CONFIG_DNSSUFFIX", (char *)&cdb2_dnssuffix, sizeof(cdb2_dnssuffix),
                             &cdb2_dnssuffix_set_from_env);
+        process_env_var_str("COMDB2_CONFIG_BMSSUFFIX", (char *)&cdb2_bmssuffix, sizeof(cdb2_bmssuffix),
+                            &cdb2_bmssuffix_set_from_env);
         process_env_var_str_on_off("COMDB2_CONFIG_ALLOW_PMUX_ROUTE", &cdb2_allow_pmux_route,
                                    &cdb2_allow_pmux_route_set_from_env);
         process_env_var_str_on_off("COMDB2_CONFIG_RETRY_DBINFO_ON_CACHED_CONNECTION_FAILURE",
@@ -1363,6 +1566,7 @@ static void read_comdb2db_environment_cfg(cdb2_hndl_tp *hndl, const char *comdb2
                                    &cdb2_retry_dbinfo_on_cached_connection_failure_set_from_env);
         process_env_var_str_on_off("COMDB2_CONFIG_GET_HOSTNAME_FROM_SOCKPOOL_FD", &get_hostname_from_sockpool_fd,
                                    &cdb2_get_hostname_from_sockpool_fd_set_from_env);
+        process_env_var_str_on_off("COMDB2_CONFIG_GET_DBINFO", &get_dbinfo, &cdb2_get_dbinfo_set_from_env);
         process_env_var_str("COMDB2_CONFIG_DEFAULT_TYPE", (char *)&cdb2_default_cluster, sizeof(cdb2_default_cluster),
                             &cdb2_default_cluster_set_from_env);
         process_env_var_int("COMDB2_CONFIG_CONNECT_TIMEOUT", &CDB2_CONNECT_TIMEOUT, &cdb2_connect_timeout_set_from_env);
@@ -1378,6 +1582,8 @@ static void read_comdb2db_environment_cfg(cdb2_hndl_tp *hndl, const char *comdb2
         process_env_var_int("COMDB2_FEATURE_USE_BMSD", &cdb2_use_bmsd, &cdb2_use_bmsd_set_from_env);
         process_env_var_int("COMDB2_FEATURE_COMDB2DB_FALLBACK", &cdb2_comdb2db_fallback,
                             &cdb2_comdb2db_fallback_set_from_env);
+        process_env_var_int("COMDB2_FEATURE_USE_OPTIONAL_IDENTITY", &cdb2_use_optional_identity,
+                            &cdb2_use_optional_identity_set_from_env);
 
         char *arg = getenv("COMDB2_CONFIG_INSTALL_STATIC_LIBS");
         if ((cdb2_install != NULL) && arg != NULL) {
@@ -1412,15 +1618,15 @@ static void read_comdb2db_environment_cfg(cdb2_hndl_tp *hndl, const char *comdb2
     }
 
     if (comdb2db_name)
-        parse_dbhosts_from_env(comdb2db_num, num_hosts, comdb2db_hosts, comdb2db_name);
+        parse_dbhosts_from_env(comdb2db_num, num_hosts, comdb2db_hosts, comdb2db_found, comdb2db_name);
 
     if (dbname)
-        parse_dbhosts_from_env(dbnum, num_db_hosts, db_hosts, dbname);
+        parse_dbhosts_from_env(dbnum, num_db_hosts, db_hosts, dbname_found, dbname);
 
     pthread_mutex_unlock(&cdb2_sockpool_mutex);
 }
 
-static void only_read_config(cdb2_hndl_tp *, int, int); /* FORWARD */
+static void only_read_config(cdb2_hndl_tp *); /* FORWARD */
 
 static int cdb2_max_room_num = 0;
 static int cdb2_has_room_distance = 0;
@@ -1429,20 +1635,24 @@ static int *cdb2_room_distance = NULL;
 static void read_comdb2db_cfg(cdb2_hndl_tp *hndl, SBUF2 *s, const char *comdb2db_name, const char *buf,
                               char comdb2db_hosts[][CDB2HOSTNAME_LEN], int *num_hosts, int *comdb2db_num,
                               const char *dbname, char db_hosts[][CDB2HOSTNAME_LEN], int *num_db_hosts, int *dbnum,
-                              int *stack_at_open, char shards[][DBNAME_LEN], int *num_shards)
+                              int *dbname_found, int *comdb2db_found, int *stack_at_open, char shards[][DBNAME_LEN],
+                              int *num_shards)
 {
     char line[PATH_MAX > 2048 ? PATH_MAX : 2048] = {0};
     int line_no = 0;
     int err = 0;
 
+    bzero(line, sizeof(line));
     debugprint("entering\n");
-    while (read_line((char *)&line, sizeof(line), s, buf, &line_no) != -1) {
+    while (cdb2_read_line((char *)&line, sizeof(line), s, buf, &line_no) != -1) {
         char *last = NULL;
         char *tok = NULL;
         tok = strtok_r(line, " :", &last);
-        if (tok == NULL)
+        if (tok == NULL) {
+            // Skip unparseable line
             continue;
-        else if (comdb2db_name && strcasecmp(comdb2db_name, tok) == 0) {
+        }
+        if (comdb2db_name && strcasecmp(comdb2db_name, tok) == 0) {
             tok = strtok_r(NULL, " :,", &last);
             if (tok && is_valid_int(tok)) {
                 *comdb2db_num = atoi(tok);
@@ -1452,6 +1662,7 @@ static void read_comdb2db_cfg(cdb2_hndl_tp *hndl, SBUF2 *s, const char *comdb2db
                 strncpy(comdb2db_hosts[*num_hosts], tok, CDB2HOSTNAME_LEN - 1);
                 (*num_hosts)++;
                 tok = strtok_r(NULL, " :,", &last);
+                *comdb2db_found = 1;
             }
         } else if (dbname && (strcasecmp(dbname, tok) == 0)) {
             tok = strtok_r(NULL, " :,", &last);
@@ -1463,6 +1674,7 @@ static void read_comdb2db_cfg(cdb2_hndl_tp *hndl, SBUF2 *s, const char *comdb2db
                 strncpy(db_hosts[*num_db_hosts], tok, CDB2HOSTNAME_LEN - 1);
                 tok = strtok_r(NULL, " :,", &last);
                 (*num_db_hosts)++;
+                *dbname_found = 1;
             }
         } else if (num_shards && strcasecmp("partition", tok) == 0) {
             tok = strtok_r(NULL, " :,", &last);
@@ -1480,10 +1692,21 @@ static void read_comdb2db_cfg(cdb2_hndl_tp *hndl, SBUF2 *s, const char *comdb2db
             }
         } else if (strcasecmp("comdb2_feature", tok) == 0) {
             tok = strtok_r(NULL, " =:,", &last);
-            if (!cdb2_iam_identity_set_from_env && (strcasecmp("iam_identity_v6", tok) == 0)) {
+            if (!cdb2_connect_host_on_reject_set_from_env && (strcasecmp("connect_host_on_reject", tok) == 0)) {
+                tok = strtok_r(NULL, " =:,", &last);
+                connect_host_on_reject = value_on_off(tok, &err);
+            } else if (!cdb2_iam_identity_set_from_env && (strcasecmp("iam_identity_v6", tok) == 0)) {
                 tok = strtok_r(NULL, " =:,", &last);
                 if (tok)
                     iam_identity = value_on_off(tok, &err);
+            } else if (!cdb2_use_ftruncate_set_from_env && (strcasecmp("use_ftruncate", tok) == 0)) {
+                tok = strtok_r(NULL, " =:,", &last);
+                if (tok)
+                    cdb2_use_ftruncate = value_on_off(tok, &err);
+            } else if (!cdb2_use_optional_identity_set_from_env && (strcasecmp("use_optional_identity", tok) == 0)) {
+                tok = strtok_r(NULL, " =:,", &last);
+                if (tok)
+                    cdb2_use_optional_identity = value_on_off(tok, &err);
             } else if (!cdb2_comdb2db_fallback_set_from_env && (strcasecmp("comdb2db_fallback", tok) == 0)) {
                 tok = strtok_r(NULL, " =:,", &last);
                 if (tok)
@@ -1614,7 +1837,7 @@ static void read_comdb2db_cfg(cdb2_hndl_tp *hndl, SBUF2 *s, const char *comdb2db
                 tok = strtok_r(NULL, " :,", &last);
                 if (tok)
                     strncpy(cdb2_comdb2dbname, tok, sizeof(cdb2_comdb2dbname) - 1);
-            } else if (!cdb2_protobuf_size_set_from_env && strcasecmp("protobuf_size", tok) == 0) {
+            } else if (!cdb2_protobuf_size_set_from_env && strcasecmp("protobuf_size_v2", tok) == 0) {
                 tok = strtok_r(NULL, " :,", &last);
                 int buf_size = atoi(tok);
                 if (hndl && buf_size > 0)
@@ -1630,6 +1853,10 @@ static void read_comdb2db_cfg(cdb2_hndl_tp *hndl, SBUF2 *s, const char *comdb2db
                 tok = strtok_r(NULL, " :,", &last);
                 if (tok)
                     strncpy(cdb2_dnssuffix, tok, sizeof(cdb2_dnssuffix) - 1);
+            } else if (!cdb2_bmssuffix_set_from_env && strcasecmp("bmssuffix", tok) == 0) {
+                tok = strtok_r(NULL, " :,", &last);
+                if (tok)
+                    strncpy(cdb2_bmssuffix, tok, sizeof(cdb2_bmssuffix) - 1);
             } else if (!cdb2_allow_pmux_route_set_from_env && strcasecmp("allow_pmux_route", tok) == 0) {
                 tok = strtok_r(NULL, " :,", &last);
                 if (tok) {
@@ -1676,6 +1903,11 @@ static void read_comdb2db_cfg(cdb2_hndl_tp *hndl, SBUF2 *s, const char *comdb2db
                     } else {
                         *stack_at_open = 0;
                     }
+                }
+            } else if (!cdb2_get_dbinfo_set_from_env && (strcasecmp("get_dbinfo_v3", tok) == 0)) {
+                tok = strtok_r(NULL, " :,", &last);
+                if (tok) {
+                    get_dbinfo = value_on_off(tok, &err);
                 }
             } else if ((strcasecmp("max_local_connection_cache_entries", tok) == 0)) {
                 if (hndl == NULL && !max_local_connection_cache_entries_envvar) {
@@ -1777,10 +2009,6 @@ static void read_comdb2db_cfg(cdb2_hndl_tp *hndl, SBUF2 *s, const char *comdb2db
                 tok = strtok_r(NULL, " :,", &last);
                 if (tok)
                     cdb2_min_tls_ver = atof(tok);
-            } else if (strcasecmp("include_defaults", tok) == 0) {
-                pthread_mutex_unlock(&cdb2_sockpool_mutex);
-                only_read_config(NULL, 1, 1);
-                pthread_mutex_lock(&cdb2_sockpool_mutex);
             } else if (strcasecmp("request_fingerprint", tok) == 0) {
                 tok = strtok_r(NULL, " :,", &last);
                 if (tok)
@@ -1795,7 +2023,7 @@ static void read_comdb2db_cfg(cdb2_hndl_tp *hndl, SBUF2 *s, const char *comdb2db
 static int cdb2_dbinfo_query(cdb2_hndl_tp *hndl, const char *type, const char *dbname, int dbnum, const char *host,
                              char valid_hosts[][CDB2HOSTNAME_LEN], int *valid_ports, int *master_node,
                              int *num_valid_hosts, int *num_valid_sameroom_hosts);
-static int get_config_file(const char *dbname, char *f, size_t s)
+static int get_config_file(const char *dbname, char *f, size_t s, int use_pkg_path)
 {
     char *root = getenv("COMDB2_ROOT");
 
@@ -1806,9 +2034,16 @@ static int get_config_file(const char *dbname, char *f, size_t s)
     if (dbname == NULL)
         return -1;
 
+    size_t n;
+    if (use_pkg_path) {
+        n = snprintf(f, s, "%s%s.cfg", CDB2DBCONFIG_PKG_PATH, dbname);
+        if (n >= s)
+            return -1;
+        return 0;
+    }
+
     if (root == NULL)
         root = QUOTE(COMDB2_ROOT);
-    size_t n;
     n = snprintf(f, s, "%s%s%s.cfg", root, CDB2DBCONFIG_NOBBENV_PATH, dbname);
     if (n >= s)
         return -1;
@@ -1850,17 +2085,18 @@ static void set_cdb2_timeouts(cdb2_hndl_tp *hndl)
 static int read_available_comdb2db_configs(cdb2_hndl_tp *hndl, char comdb2db_hosts[][CDB2HOSTNAME_LEN],
                                            const char *comdb2db_name, int *num_hosts, int *comdb2db_num,
                                            const char *dbname, char db_hosts[][CDB2HOSTNAME_LEN], int *num_db_hosts,
-                                           int *dbnum, int noLock, int defaultOnly, char shards[][DBNAME_LEN],
-                                           int *num_shards)
+                                           int *dbnum, char shards[][DBNAME_LEN], int *num_shards)
 {
+    SBUF2 *s = NULL;
     char filename[PATH_MAX];
-    SBUF2 *s;
+    int comdb2db_found = 0;
+    int dbname_found = 0;
     int fallback_on_bb_bin = 1;
 
     if (hndl)
         debugprint("entering\n");
 
-    if (!noLock) pthread_mutex_lock(&cdb2_cfg_lock);
+    pthread_mutex_lock(&cdb2_cfg_lock);
 
     if (num_hosts)
         *num_hosts = 0;
@@ -1870,56 +2106,100 @@ static int read_available_comdb2db_configs(cdb2_hndl_tp *hndl, char comdb2db_hos
         *num_shards = 0;
     int *send_stack = hndl ? (&hndl->send_stack) : NULL;
 
-    if (!defaultOnly && CDB2DBCONFIG_BUF != NULL) {
-        read_comdb2db_cfg(NULL, NULL, comdb2db_name, CDB2DBCONFIG_BUF, comdb2db_hosts, num_hosts, comdb2db_num, dbname,
-                          db_hosts, num_db_hosts, dbnum, send_stack, shards, num_shards);
-        fallback_on_bb_bin = 0;
+#ifdef CDB2API_TEST
+    if (cdb2cfg_override_all_config_paths) {
+        if ((s = cdb2_sbuf2openread(cdb2dbconfig_singleconfig)) != NULL) {
+            read_comdb2db_cfg(NULL, s, comdb2db_name, NULL, comdb2db_hosts, num_hosts, comdb2db_num, dbname, db_hosts,
+                              num_db_hosts, dbnum, &dbname_found, &comdb2db_found, send_stack, shards, num_shards);
+            sbuf2close(s);
+        }
+
+        if ((s = cdb2_sbuf2openread(cdb2dbconfig_singleconfig)) != NULL) {
+            read_comdb2db_cfg(hndl, s, comdb2db_name, NULL, comdb2db_hosts, num_hosts, comdb2db_num, dbname, db_hosts,
+                              num_db_hosts, dbnum, &dbname_found, &comdb2db_found, send_stack, shards, num_shards);
+            sbuf2close(s);
+        }
+
+        if (cdb2_use_env_vars) {
+            read_comdb2db_environment_cfg(hndl, comdb2db_name, comdb2db_hosts, num_hosts, comdb2db_num, dbname,
+                                          db_hosts, num_db_hosts, dbnum, &dbname_found, &comdb2db_found);
+        }
+
     } else {
-        if (!defaultOnly && *CDB2DBCONFIG_NOBBENV != '\0') {
-            s = sbuf2openread(CDB2DBCONFIG_NOBBENV);
-            if (s != NULL) {
+#endif
+
+#ifdef CDB2API_TEST
+        if ((s = cdb2_sbuf2openread(cdb2api_test_comdb2db_cfg)) != NULL) {
+            read_comdb2db_cfg(NULL, s, comdb2db_name, NULL, comdb2db_hosts, num_hosts, comdb2db_num, dbname, db_hosts,
+                              num_db_hosts, dbnum, &dbname_found, &comdb2db_found, send_stack, shards, num_shards);
+            sbuf2close(s);
+            fallback_on_bb_bin = 0;
+        } else
+#endif /* CDB2API_TEST */
+
+            if (CDB2DBCONFIG_BUF != NULL) {
+                read_comdb2db_cfg(NULL, NULL, comdb2db_name, CDB2DBCONFIG_BUF, comdb2db_hosts, num_hosts, comdb2db_num,
+                                  dbname, db_hosts, num_db_hosts, dbnum, &dbname_found, &comdb2db_found, send_stack,
+                                  shards, num_shards);
+                fallback_on_bb_bin = 0;
+            } else if (*CDB2DBCONFIG_NOBBENV != '\0' && (s = cdb2_sbuf2openread(CDB2DBCONFIG_NOBBENV)) != NULL) {
                 read_comdb2db_cfg(NULL, s, comdb2db_name, NULL, comdb2db_hosts, num_hosts, comdb2db_num, dbname,
-                                  db_hosts, num_db_hosts, dbnum, send_stack, shards, num_shards);
+                                  db_hosts, num_db_hosts, dbnum, &dbname_found, &comdb2db_found, send_stack, shards,
+                                  num_shards);
                 sbuf2close(s);
                 fallback_on_bb_bin = 0;
             }
-        }
-    }
 
-    /* This is a temporary solution.  There's no clear plan for how comdb2db.cfg
-     * will be deployed to non-dbini machines. In the meantime, we have
-     * programmers who want to use the API on dbini/mini machines. So if we
-     * can't find the file in any standard location, look at /bb/bin
-     * Once deployment details for comdb2db.cfg solidify, this will go away. */
-    if (fallback_on_bb_bin) {
-        s = sbuf2openread(CDB2DBCONFIG_TEMP_BB_BIN);
-        if (s != NULL) {
-            read_comdb2db_cfg(NULL, s, comdb2db_name, NULL, comdb2db_hosts, num_hosts, comdb2db_num, dbname, db_hosts,
-                              num_db_hosts, dbnum, send_stack, shards, num_shards);
-            sbuf2close(s);
+        /* This is a temporary solution.  There's no clear plan for how comdb2db.cfg
+         * will be deployed to non-dbini machines. In the meantime, we have
+         * programmers who want to use the API on dbini/mini machines. So if we
+         * can't find the file in any standard location, look at /bb/bin
+         * Once deployment details for comdb2db.cfg solidify, this will go away. */
+        if (fallback_on_bb_bin) {
+            if ((s = cdb2_sbuf2openread(CDB2DBCONFIG_TEMP_BB_BIN)) != NULL) {
+                read_comdb2db_cfg(NULL, s, comdb2db_name, NULL, comdb2db_hosts, num_hosts, comdb2db_num, dbname,
+                                  db_hosts, num_db_hosts, dbnum, &dbname_found, &comdb2db_found, send_stack, shards,
+                                  num_shards);
+                sbuf2close(s);
+            }
         }
-    }
 
-    if (get_config_file(dbname, filename, sizeof(filename)) == 0) {
-        s = sbuf2openread(filename);
-        if (s != NULL) {
+#ifdef CDB2API_TEST
+        if ((s = cdb2_sbuf2openread(cdb2api_test_dbname_cfg)) != NULL) {
             read_comdb2db_cfg(hndl, s, comdb2db_name, NULL, comdb2db_hosts, num_hosts, comdb2db_num, dbname, db_hosts,
-                              num_db_hosts, dbnum, send_stack, shards, num_shards);
+                              num_db_hosts, dbnum, &dbname_found, &comdb2db_found, send_stack, shards, num_shards);
             sbuf2close(s);
+        } else
+#endif /* CDB2API_TEST */
+
+            if (get_config_file(dbname, filename, sizeof(filename), 0) == 0 &&
+                (s = cdb2_sbuf2openread(filename)) != NULL) {
+                read_comdb2db_cfg(hndl, s, comdb2db_name, NULL, comdb2db_hosts, num_hosts, comdb2db_num, dbname,
+                                  db_hosts, num_db_hosts, dbnum, &dbname_found, &comdb2db_found, send_stack, shards,
+                                  num_shards);
+                sbuf2close(s);
+            } else if (get_config_file(dbname, filename, sizeof(filename), 1) == 0 &&
+                       (s = cdb2_sbuf2openread(filename)) != NULL) {
+                read_comdb2db_cfg(hndl, s, comdb2db_name, NULL, comdb2db_hosts, num_hosts, comdb2db_num, dbname,
+                                  db_hosts, num_db_hosts, dbnum, &dbname_found, &comdb2db_found, send_stack, shards,
+                                  num_shards);
+                sbuf2close(s);
+            }
+        if (cdb2_use_env_vars) {
+            read_comdb2db_environment_cfg(hndl, comdb2db_name, comdb2db_hosts, num_hosts, comdb2db_num, dbname,
+                                          db_hosts, num_db_hosts, dbnum, &dbname_found, &comdb2db_found);
         }
+#ifdef CDB2API_TEST
     }
-    if (cdb2_use_env_vars) {
-        read_comdb2db_environment_cfg(hndl, comdb2db_name, comdb2db_hosts, num_hosts, comdb2db_num, dbname, db_hosts,
-                                      num_db_hosts, dbnum);
-    }
-    if (!noLock) pthread_mutex_unlock(&cdb2_cfg_lock);
+#endif
+    pthread_mutex_unlock(&cdb2_cfg_lock);
     return 0;
 }
 
 int cdb2_get_comdb2db(char **comdb2dbname, char **comdb2dbclass)
 {
     if (!strlen(cdb2_comdb2dbname)) {
-        read_available_comdb2db_configs(NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 0, 0, NULL, NULL);
+        read_available_comdb2db_configs(NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
     }
     (*comdb2dbname) = strdup(cdb2_comdb2dbname);
     (*comdb2dbclass) = strdup((strcmp(cdb2_comdb2dbname, "comdb3db") == 0) ? "dev" : "prod");
@@ -1985,7 +2265,7 @@ static int get_comdb2db_hosts(cdb2_hndl_tp *hndl, char comdb2db_hosts[][CDB2HOST
         debugprint("entering\n");
 
     rc = read_available_comdb2db_configs(hndl, comdb2db_hosts, comdb2db_name, num_hosts, comdb2db_num, dbname, db_hosts,
-                                         num_db_hosts, dbnum, 0, 0, shards, num_shards);
+                                         num_db_hosts, dbnum, shards, num_shards);
     if (rc == -1)
         return rc;
     if (master)
@@ -2264,6 +2544,61 @@ static void sockpool_close_all(void)
     for ((v) = TAILQ_FIRST(head); (v) && ((tmp) = TAILQ_NEXT((v), field), 1); (v) = (tmp))
 #endif
 
+#ifdef CDB2API_TEST
+
+void dump_cached_connections(void)
+{
+    struct local_cached_connection *cc;
+    printf("lru:\n");
+    TAILQ_FOREACH(cc, &local_connection_cache, local_cache_lnk)
+    {
+        if (local_connection_cache_use_sbuf)
+            printf("%p %s %d\n", cc, cc->typestr, sbuf2fileno(cc->sb));
+        else
+            printf("%p %s %d\n", cc, cc->typestr, cc->fd);
+    }
+    printf("used:\n");
+    TAILQ_FOREACH(cc, &free_local_connection_cache, local_cache_lnk)
+    {
+        if (local_connection_cache_use_sbuf)
+            printf("%p %d\n", cc, sbuf2fileno(cc->sb));
+        else
+            printf("%p %d\n", cc, cc->fd);
+    }
+    printf("hits %d missed %d evicts %d\n", num_cache_hits, num_cache_misses, num_cache_lru_evicts);
+}
+
+int get_num_cached_connections_for(const char *dbname)
+{
+    char typestr[20];
+    sprintf(typestr, "/%s/", dbname);
+    struct local_cached_connection *cc;
+    int nconn = 0;
+    TAILQ_FOREACH(cc, &local_connection_cache, local_cache_lnk)
+    {
+        if (strstr(cc->typestr, typestr))
+            nconn++;
+    }
+    return nconn;
+}
+
+int get_cached_connection_index(const char *dbname)
+{
+    char typestr[20];
+    sprintf(typestr, "/%s/", dbname);
+    struct local_cached_connection *cc;
+    int nconn = 0;
+    TAILQ_FOREACH(cc, &local_connection_cache, local_cache_lnk)
+    {
+        if (strstr(cc->typestr, typestr))
+            return nconn;
+        nconn++;
+    }
+    return -1;
+}
+
+#endif
+
 static int local_connection_cache_get_fd(const cdb2_hndl_tp *hndl, const char *typestr)
 {
     int fd = -1;
@@ -2280,9 +2615,16 @@ static int local_connection_cache_get_fd(const cdb2_hndl_tp *hndl, const char *t
                 TAILQ_REMOVE(&local_connection_cache, cc, local_cache_lnk);
                 TAILQ_INSERT_TAIL(&free_local_connection_cache, cc, local_cache_lnk);
                 connection_cache_entries--;
+#ifdef CDB2API_TEST
+                ++num_cache_hits;
+#endif
                 break;
             }
         }
+#ifdef CDB2API_TEST
+        if (fd == -1)
+            ++num_cache_misses;
+#endif
         pthread_mutex_unlock(&local_connection_cache_lock);
     }
     return fd;
@@ -2320,8 +2662,15 @@ static SBUF2 *local_connection_cache_get_sbuf(const cdb2_hndl_tp *hndl, const ch
                 TAILQ_REMOVE(&local_connection_cache, cc, local_cache_lnk);
                 TAILQ_INSERT_TAIL(&free_local_connection_cache, cc, local_cache_lnk);
                 connection_cache_entries--;
+#ifdef CDB2API_TEST
+                ++num_cache_hits;
+#endif
             }
         }
+#ifdef CDB2API_TEST
+        if (sb == NULL)
+            ++num_cache_misses;
+#endif
         pthread_mutex_unlock(&local_connection_cache_lock);
     }
     while (nexpired-- > 0) {
@@ -2363,6 +2712,10 @@ static int local_connection_cache_put_fd(const cdb2_hndl_tp *hndl, const char *t
 
         /* Stripe out SSL before placing the fd in the cache. */
         rc = sslio_close(sb, 1);
+#ifdef CDB2API_TEST
+        if (fail_sslio_close_in_local_cache)
+            rc = -1;
+#endif
         /* The fd can't be shut down cleanly. Don't donate it.
            Also return a fake good rcode to prevent caller from donating it to sockpool */
         if (rc != 0) {
@@ -2374,6 +2727,9 @@ static int local_connection_cache_put_fd(const cdb2_hndl_tp *hndl, const char *t
         if (connection_cache_entries >= max_local_connection_cache_entries) {
             /* lru an entry if we've reached the max number we want to cache */
             cc = TAILQ_LAST(&local_connection_cache, local_connection_cache_list);
+#ifdef CDB2API_TEST
+            ++num_cache_lru_evicts;
+#endif
             TAILQ_REMOVE(&local_connection_cache, cc, local_cache_lnk);
             close(cc->fd);
             cc->fd = -1;
@@ -2395,6 +2751,19 @@ static int local_connection_cache_put_fd(const cdb2_hndl_tp *hndl, const char *t
             cc->fd = fd;
             TAILQ_INSERT_HEAD(&local_connection_cache, cc, local_cache_lnk);
 
+#ifdef CDB2API_TEST
+            struct local_cached_connection *cc;
+            int found = 0;
+            TAILQ_FOREACH(cc, &local_connection_cache, local_cache_lnk)
+            {
+                if (strcmp(cc->typestr, typestr) == 0) {
+                    found = 1;
+                    break;
+                }
+            }
+            if (!found)
+                abort();
+#endif
             sbuf2free(sb);
             donated = 1;
         }
@@ -2424,6 +2793,9 @@ static int local_connection_cache_put_sbuf(const cdb2_hndl_tp *hndl, const char 
         if (connection_cache_entries >= max_local_connection_cache_entries) {
             /* lru an entry if we've reached the max number we want to cache */
             cc = TAILQ_LAST(&local_connection_cache, local_connection_cache_list);
+#ifdef CDB2API_TEST
+            ++num_cache_lru_evicts;
+#endif
             TAILQ_REMOVE(&local_connection_cache, cc, local_cache_lnk);
             int fd = sbuf2fileno(cc->sb);
             if (sbuf2free(cc->sb) == 0) /* the function closes fd on error */
@@ -2446,6 +2818,19 @@ static int local_connection_cache_put_sbuf(const cdb2_hndl_tp *hndl, const char 
             cc->when = time(NULL);
             TAILQ_INSERT_HEAD(&local_connection_cache, cc, local_cache_lnk);
 
+#ifdef CDB2API_TEST
+            struct local_cached_connection *cc;
+            int found = 0;
+            TAILQ_FOREACH(cc, &local_connection_cache, local_cache_lnk)
+            {
+                if (strcmp(cc->typestr, typestr) == 0) {
+                    found = 1;
+                    break;
+                }
+            }
+            if (!found)
+                abort();
+#endif
             donated = 1;
         }
         pthread_mutex_unlock(&local_connection_cache_lock);
@@ -2461,7 +2846,11 @@ static int local_connection_cache_put(const cdb2_hndl_tp *hndl, const char *type
     return local_connection_cache_put_fd(hndl, typestr, sb);
 }
 
-static void local_connection_cache_clear(int do_close)
+#ifndef CDB2API_TEST
+static
+#endif
+    void
+    local_connection_cache_clear(int do_close)
 {
     struct local_cached_connection *cc;
     while ((cc = TAILQ_FIRST(&local_connection_cache)) != NULL) {
@@ -2481,6 +2870,12 @@ static void local_connection_cache_clear(int do_close)
         }
     }
     connection_cache_entries = 0;
+
+#ifdef CDB2API_TEST
+    num_cache_lru_evicts = 0;
+    num_cache_hits = 0;
+    num_cache_misses = 0;
+#endif
 }
 
 // cdb2_socket_pool_get_ll: low-level
@@ -2488,6 +2883,14 @@ static int cdb2_socket_pool_get_ll(cdb2_hndl_tp *hndl, const char *typestr, int 
 {
     int sp_generation = -1;
     int fd = -1;
+
+#ifdef CDB2API_TEST
+    if (fail_sockpool) {
+        --fail_sockpool;
+        return -1;
+    }
+#endif
+
     int enabled = 0;
     int sockpool_fd = -1;
     pthread_mutex_lock(&cdb2_sockpool_mutex);
@@ -2617,6 +3020,17 @@ int cdb2_socket_pool_get_fd(cdb2_hndl_tp *hndl, const char *typestr, int dbnum, 
 SBUF2 *cdb2_socket_pool_get(cdb2_hndl_tp *hndl, const char *typestr, int dbnum, int *port, int *was_from_local_cache)
 {
     SBUF2 *sb = NULL;
+
+#ifdef CDB2API_TEST
+    if (fail_sockpool) {
+        --fail_sockpool;
+        if (log_calls)
+            fprintf(stderr, "%p> %s(%s,%d,%p,%p): fd=%d\n", (void *)pthread_self(), __func__, typestr, dbnum, port,
+                    was_from_local_cache, sbuf2fileno(sb));
+        return NULL;
+    }
+#endif
+
     if (was_from_local_cache) {
         *was_from_local_cache = 0;
         sb = local_connection_cache_get(hndl, typestr);
@@ -2721,12 +3135,14 @@ static inline int cdb2_hostid()
 }
 
 typedef enum {
-    NEWSQL_STATE_NONE = 0,
+    NEWSQL_STATE_NONE,
     /* Query is making progress. Applicable only when type is HEARTBEAT */
     NEWSQL_STATE_ADVANCING,
     /* RESET from in-process cache. Applicable only when type is RESET */
     NEWSQL_STATE_LOCALCACHE
-} newsql_state;
+} newsql_client_state;
+
+typedef enum { NEWSQL_SERVER_STATE_NONE } newsql_server_state;
 
 static int send_reset(SBUF2 *sb, int localcache)
 {
@@ -2817,11 +3233,21 @@ static int try_ssl(cdb2_hndl_tp *hndl, SBUF2 *sb)
     rc = sbuf2fwrite((char *)&hdr, sizeof(hdr), 1, sb);
     if (rc != 1)
         return -1;
+#ifdef CDB2API_TEST
+    if ((rc = sbuf2flush(sb)) < 0 || (rc = sbuf2getc(sb)) < 0 || fail_ssl_negotiation_once) {
+#else
     if ((rc = sbuf2flush(sb)) < 0 || (rc = sbuf2getc(sb)) < 0) {
+#endif
         /* If SSL is optional (this includes ALLOW and PREFER), change
            my mode to ALLOW so that we can reconnect in plaintext. */
         if (SSL_IS_OPTIONAL(hndl->c_sslmode))
             hndl->c_sslmode = SSL_ALLOW;
+#ifdef CDB2API_TEST
+        if (rc >= 0) {
+            --fail_ssl_negotiation_once;
+            return -1;
+        }
+#endif
         return rc;
     }
 
@@ -2964,10 +3390,13 @@ static int cdb2portmux_get(cdb2_hndl_tp *hndl, const char *type, const char *rem
 /* Tries to connect to specified node using sockpool.
  * If there is none, then makes a new socket connection.
  */
-static int newsql_connect(cdb2_hndl_tp *hndl, int node_indx)
+static int newsql_connect(cdb2_hndl_tp *hndl, int idx)
 {
-    const char *host = hndl->hosts[node_indx];
-    int port = hndl->ports[node_indx];
+#ifdef CDB2API_TEST
+    ++num_sql_connects;
+#endif
+    const char *host = hndl->hosts[idx];
+    int port = hndl->ports[idx];
     debugprint("entering, host '%s:%d'\n", host, port);
     int fd = -1;
     int rc = 0;
@@ -2997,44 +3426,62 @@ static int newsql_connect(cdb2_hndl_tp *hndl, int node_indx)
                    hndl->newsql_typestr);
     }
 
-    while (!hndl->is_admin && !(hndl->flags & CDB2_MASTER) &&
-           (sb = cdb2_socket_pool_get(hndl, hndl->newsql_typestr, hndl->dbnum, NULL, &use_local_cache)) != NULL) {
+retry_newsql_connect:
+    if (!hndl->is_admin && !(hndl->flags & CDB2_MASTER)) {
+        if (hndl->num_hosts && hndl->is_rejected && connect_host_on_reject) {
+            char host_typestr[TYPESTR_LEN - TYPE_LEN + CDB2HOSTNAME_LEN];
+            snprintf(host_typestr, sizeof(host_typestr), "comdb2/%s/%s/newsql/%s", hndl->dbname, host, hndl->policy);
+            sb = cdb2_socket_pool_get(hndl, host_typestr, hndl->dbnum, NULL, &use_local_cache);
+        } else {
+            sb = cdb2_socket_pool_get(hndl, hndl->newsql_typestr, hndl->dbnum, NULL, &use_local_cache);
+        }
         fd = sbuf2fileno(sb);
         get_host_and_port_from_fd(fd, hndl->cached_host, sizeof(hndl->cached_host), &hndl->cached_port);
-        if (send_reset(sb, 0) == 0) {
-            break;      // connection is ready
-        }
-        sbuf2close(sb); // retry newsql connect;
     }
 
     if (fd < 0) {
-        if (!cdb2_allow_pmux_route) {
-            if (port <= 0) {
+        if (hndl->num_hosts == 0 && hndl->got_dbinfo == 0) {
+            hndl->got_dbinfo = 1;
+            cdb2_get_dbhosts(hndl);
+            host = hndl->hosts[idx];
+        }
+        if (port <= 0) {
+            if (!cdb2_allow_pmux_route)
                 port = cdb2portmux_get(hndl, hndl->type, host, "comdb2", "replication", hndl->dbname);
-                hndl->ports[node_indx] = port;
-            }
-            fd = cdb2_tcpconnecth_to(hndl, host, port, 0, hndl->connect_timeout);
-        } else {
-            if (port <= 0) {
+            else {
                 /* cdb2portmux_route() works without the assignment. We do it here to make it clear
                    that we will be connecting directly to portmux on this host. */
-                hndl->ports[node_indx] = CDB2_PORTMUXPORT;
+                port = CDB2_PORTMUXPORT;
             }
-            fd = cdb2portmux_route(hndl, host, "comdb2", "replication",
-                                   hndl->dbname);
+            hndl->ports[idx] = port;
         }
+
+        if (!cdb2_allow_pmux_route)
+            fd = cdb2_tcpconnecth_to(hndl, host, port, 0, hndl->connect_timeout);
+        else
+            fd = cdb2portmux_route(hndl, host, "comdb2", "replication", hndl->dbname);
         if (fd < 0) {
             rc = -1;
             goto after_callback;
         }
-
-        if ((sb = sbuf2open(fd, 0)) == 0) {
+        sb = sbuf2open(fd, 0);
+        if (sb == 0) {
             close(fd);
             rc = -1;
             goto after_callback;
         }
-        sbuf2printf(sb, hndl->is_admin ? "@newsql\n" : "newsql\n");
+        if (hndl->is_admin)
+            sbuf2printf(sb, "@");
+        sbuf2printf(sb, "newsql\n");
         sbuf2flush(sb);
+    } else {
+        if (send_reset(sb, 0) != 0) {
+            sbuf2close(sb);
+            if (hndl->is_admin)
+                fd = -1;
+            sb = NULL;
+            goto retry_newsql_connect;
+        }
     }
 
     sbuf2settimeout(sb, hndl->socket_timeout, hndl->socket_timeout);
@@ -3048,7 +3495,7 @@ static int newsql_connect(cdb2_hndl_tp *hndl, int node_indx)
     hndl->sb = sb;
     hndl->num_set_commands_sent = 0;
     hndl->sent_client_info = 0;
-    hndl->connected_host = node_indx;
+    hndl->connected_host = idx;
     hndl->hosts_connected[hndl->connected_host] = 1;
     debugprint("connected_host=%s\n", hndl->hosts[hndl->connected_host]);
 
@@ -3070,13 +3517,10 @@ static int newsql_disconnect(cdb2_hndl_tp *hndl, SBUF2 *sb, int line)
     int fd = sbuf2fileno(sb);
 
     int timeoutms = 10 * 1000;
-    if (hndl->is_admin ||
+    if (hndl->is_admin || hndl->is_rejected ||
         (hndl->firstresponse &&
-         (!hndl->lastresponse ||
-          (hndl->lastresponse->response_type != RESPONSE_TYPE__LAST_ROW))) ||
-        (!hndl->firstresponse) ||
-        (hndl->in_trans) ||
-        ((hndl->flags & CDB2_TYPE_IS_FD) != 0)) {
+         (!hndl->lastresponse || (hndl->lastresponse->response_type != RESPONSE_TYPE__LAST_ROW))) ||
+        (!hndl->firstresponse) || (hndl->in_trans) || (hndl->pid != _PID) || ((hndl->flags & CDB2_TYPE_IS_FD) != 0)) {
         sbuf2close(sb);
     } else {
         int donated = local_connection_cache_put(hndl, hndl->newsql_typestr, sb);
@@ -3097,7 +3541,7 @@ static int cdb2portmux_get(cdb2_hndl_tp *hndl, const char *type,
     char res[32];
     SBUF2 *ss = NULL;
     int rc, fd, port = -1;
-
+    bzero(name, sizeof(name));
     void *callbackrc;
     int overwrite_rc = 0;
     cdb2_event *e = NULL;
@@ -3152,11 +3596,11 @@ static int cdb2portmux_get(cdb2_hndl_tp *hndl, const char *type,
     sbuf2settimeout(ss, hndl->connect_timeout, hndl->connect_timeout);
     sbuf2printf(ss, "get %s\n", name);
     sbuf2flush(ss);
-    res[0] = '\0';
+    res[0] = 0;
     sbuf2gets(res, sizeof(res), ss);
-    sbuf2close(ss);
     debugprint("get '%s' returns res='%s'\n", name, res);
     if (res[0] == '\0') {
+        sbuf2close(ss);
         snprintf(hndl->errstr, sizeof(hndl->errstr),
                  "%s:%d Invalid response from portmux.\n", __func__, __LINE__);
         port = -1;
@@ -3168,6 +3612,8 @@ static int cdb2portmux_get(cdb2_hndl_tp *hndl, const char *type,
                  "%s:%d Invalid response from portmux.\n", __func__, __LINE__);
         port = -1;
     }
+    sbuf2close(ss);
+
 after_callback:
     while ((e = cdb2_next_callback(hndl, CDB2_AFTER_PMUX, e)) != NULL) {
         callbackrc = cdb2_invoke_callback(
@@ -3175,6 +3621,7 @@ after_callback:
             CDB2_RETURN_VALUE, (intptr_t)port);
         PROCESS_EVENT_CTRL_AFTER(hndl, e, port, callbackrc);
     }
+
     return port;
 }
 
@@ -3196,8 +3643,6 @@ static inline int cdb2_try_connect_range(cdb2_hndl_tp *hndl, int begin, int low,
     }
     return -1;
 }
-
-static int cdb2_get_dbhosts(cdb2_hndl_tp *hndl);
 
 /* combine hashes similar to hash_combine from boost library */
 static uint64_t val_combine(uint64_t lhs, uint64_t rhs)
@@ -3340,6 +3785,12 @@ retry:
     b_read = sbuf2fread((char *)&hdr, 1, sizeof(hdr), sb);
     debugprint("READ HDR b_read=%d, sizeof(hdr)=(%zu):\n", b_read, sizeof(hdr));
 
+#ifdef CDB2API_TEST
+    if (fail_read > 0) {
+        --fail_read;
+        b_read = -1;
+    }
+#endif
     if (b_read != sizeof(hdr)) {
         debugprint("bad read or numbytes, b_read=%d, sizeof(hdr)=(%zu):\n",
                    b_read, sizeof(hdr));
@@ -3783,7 +4234,7 @@ static int cdb2_send_query(cdb2_hndl_tp *hndl, cdb2_hndl_tp *event_hndl,
     if (hndl && hndl->id_blob) {
         sqlquery.identity = hndl->id_blob;
     } else if (iam_identity && identity_cb && (hndl && (hndl->flags & CDB2_SQL_ROWS) == 0)) {
-        id_blob = identity_cb->getIdentity();
+        id_blob = identity_cb->getIdentity(hndl, cdb2_use_optional_identity);
         if (id_blob->data.data) {
             sqlquery.identity = id_blob;
         }
@@ -3916,6 +4367,15 @@ static int cdb2_send_query(cdb2_hndl_tp *hndl, cdb2_hndl_tp *event_hndl,
         goto after_callback;
     }
 
+#ifdef CDB2API_TEST
+    if (sqlquery.identity && sqlquery.identity->principal && sqlquery.identity->data.data) {
+        sent_valid_identity = 1;
+        strncpy(sent_identity_principal, sqlquery.identity->principal, sizeof(sent_identity_principal));
+    } else {
+        sent_valid_identity = 0;
+    }
+#endif
+
     if (trans_append && hndl->snapshot_file > 0) {
         /* Retry number of transaction is different from that of query.*/
         struct cdb2_query *item = malloc(sizeof(struct cdb2_query));
@@ -3997,7 +4457,7 @@ retry_next_record:
     if (hndl->first_buf == NULL || hndl->sb == NULL)
         PRINT_AND_RETURN_OK(CDB2_OK_DONE);
 
-    if (hndl->firstresponse->error_code)
+    if (hndl->firstresponse && hndl->firstresponse->error_code)
         PRINT_AND_RETURN_OK(hndl->firstresponse->error_code);
 
     if (hndl->lastresponse) {
@@ -4019,6 +4479,12 @@ retry_next_record:
     }
 
     rc = cdb2_read_record(hndl, &hndl->last_buf, &len, NULL);
+#ifdef CDB2API_TEST
+    if (fail_next) {
+        --fail_next;
+        rc = -1;
+    }
+#endif
     if (rc) {
         newsql_disconnect(hndl, hndl->sb, __LINE__);
         sprintf(hndl->errstr, "%s: Timeout while reading response from server",
@@ -4879,6 +5345,18 @@ static int process_ssl_set_command(cdb2_hndl_tp *hndl, const char *cmd)
         if (hndl->sb != NULL) {
             newsql_disconnect(hndl, hndl->sb, __LINE__);
         }
+
+        /* XXX-GET-DBINFO when client asks for SSL, learn server's SSL capability
+           from dbinfo if we haven't done so. We need dbinfo for 1) handling old
+           server versions which do not have the ssl bit in dbinfo; 2) figuring
+           out the host name for an SSL session in order for the session to be reused
+           correctly (i.e., if cluster nodes are configured with different certificates,
+           we would want to match a session to its corresponding host, and we get that
+           host information from dbinfo). There's a similar logic in set_up_ssl_params(). */
+        if (hndl->c_sslmode >= SSL_REQUIRE && (hndl->num_hosts == 0 && hndl->got_dbinfo == 0)) {
+            hndl->got_dbinfo = 1;
+            rc = cdb2_get_dbhosts(hndl);
+        }
     }
 
     return rc;
@@ -5034,6 +5512,7 @@ static int process_set_command(cdb2_hndl_tp *hndl, const char *sql)
                     skip_len += 12;
                     set_tok = set_tok2;
                     set_tok2 = NULL;
+                    hndl->is_chunk = CHUNK_IN_PROGRESS;
                 }
             } else if (strncasecmp(set_tok, "partition", 9) == 0) {
                 skip_len += 10;
@@ -5165,6 +5644,18 @@ static void attach_to_handle(cdb2_hndl_tp *child, cdb2_hndl_tp *parent)
     child->events = parent->events;
     child->gbl_event_version = parent->gbl_event_version;
 
+    /* XXX-GET-DBINFO when client asks for SSL, learn server's SSL capability
+    from dbinfo if we haven't done so. We need dbinfo for 1) handling old
+    server versions which do not have the ssl bit in dbinfo; 2) figuring
+    out the host name for an SSL session in order for the session to be reused
+    correctly (i.e., if cluster nodes are configured with different certificates,
+    we would want to match a session to its corresponding host, and we get that
+    host information from dbinfo). There's a similar logic in set_up_ssl_params(). */
+    if (child->c_sslmode >= SSL_REQUIRE && (child->num_hosts == 0 && child->got_dbinfo == 0)) {
+        child->got_dbinfo = 1;
+        cdb2_get_dbhosts(child);
+    }
+
     memcpy(&child->context_msgs, &parent->context_msgs, sizeof(child->context_msgs));
     // this is a new handle so send if non-empty
     child->context_msgs.has_changed = child->context_msgs.count > 0;
@@ -5188,7 +5679,34 @@ static int cdb2_run_statement_typed_int(cdb2_hndl_tp *hndl, const char *sql, int
 
     debugprint("running '%s' from line %d\n", sql, line);
 
-    consume_previous_query(hndl);
+    if (hndl->is_invalid) {
+        sprintf(hndl->errstr, "Running query on an invalid sql handle\n");
+        PRINT_AND_RETURN(CDB2ERR_BADSTATE);
+    }
+
+    if (hndl->pid != _PID) {
+        pid_t oldpid = hndl->pid;
+        newsql_disconnect(hndl, hndl->sb, __LINE__);
+        hndl->pid = _PID;
+
+        if (hndl->in_trans) {
+            sprintf(hndl->errstr, "Can't continue transaction started in another process (pid %d)", (int)oldpid);
+            PRINT_AND_RETURN(CDB2ERR_BADSTATE);
+        }
+    } else if (hndl->ack) {
+        hndl->ack = 0;
+        if (hndl->sb) {
+            int fd = sbuf2fileno(hndl->sb);
+            shutdown(fd, SHUT_RDWR);
+        }
+    } else {
+        consume_previous_query(hndl);
+    }
+
+    clear_responses(hndl);
+
+    hndl->rows_read = 0;
+
     if (!sql)
         return 0;
 
@@ -5268,8 +5786,19 @@ retry_queries:
         }
     }
 
+    if (hndl->num_hosts == 0 && hndl->got_dbinfo == 0) {
+        if (retries_done == 1) {
+            goto after_delay;
+        }
+        /* discount first attempt without dbinfo */
+        --retries_done;
+        hndl->got_dbinfo = 1;
+        cdb2_get_dbhosts(hndl);
+    }
+
     int tmsec = 0;
 
+    // Add wait if we have already tried on all the nodes.
     if (!hndl->sb && (retries_done > hndl->num_hosts)) {
         tmsec = (retries_done - hndl->num_hosts) * 100;
     }
@@ -5312,8 +5841,21 @@ retry_queries:
             }
 
             debugprint("polling for %d ms\n", tmsec);
+            // Add wait if we have already tried on all the nodes.
             poll(NULL, 0, tmsec);
         }
+    }
+after_delay:
+#ifdef CDB2API_TEST
+    if (fail_sb) {
+        --fail_sb;
+        if (hndl->sb)
+            sbuf2close(hndl->sb);
+        hndl->sb = NULL;
+    }
+#endif
+
+    if (!hndl->sb) {
         cdb2_connect_sqlhost(hndl);
         if (hndl->sb == NULL) {
             debugprint("rc=%d goto retry_queries on connect failure\n", rc);
@@ -5362,6 +5904,12 @@ retry_queries:
         if (rc != 0)
             hndl->query_no -= run_last;
     }
+#ifdef CDB2API_TEST
+    if (fail_send) {
+        --fail_send;
+        rc = -1;
+    }
+#endif
     if (rc) {
         debugprint("cdb2_send_query rc = %d\n", rc);
         sprintf(hndl->errstr, "%s: Can't send query to the db", __func__);
@@ -5472,6 +6020,13 @@ read_record:
                 SSL_SESSION_free(hndl->sess->sessobj);
                 hndl->sess->sessobj = NULL;
             }
+
+            /* first_buf is a protobuf payload and firstresponse is the unpacked
+                C structure of first_buf. Hence either both first_buf and
+                firstresponse are NULL, or neither of them should be NULL.
+
+                Here firstresponse is NULL. So first_buf must be manually
+                freed and set to NULL. */
             free(hndl->first_buf);
             hndl->first_buf = NULL;
             GOTO_RETRY_QUERIES();
@@ -5665,6 +6220,7 @@ read_record:
     }
 
     if (hndl->firstresponse->error_code == CDB2__ERROR_CODE__APPSOCK_LIMIT) {
+        hndl->is_rejected = 1;
         newsql_disconnect(hndl, hndl->sb, __LINE__);
         hndl->sb = NULL;
         // retry all shouldn't matter here. Can only happen at beginning of transaction on begin?
@@ -5711,6 +6267,12 @@ read_record:
     }
 
     if (hndl->firstresponse->response_type == RESPONSE_TYPE__COLUMN_NAMES) {
+#ifdef CDB2API_TEST
+        if (fail_reject) {
+            --fail_reject;
+            hndl->firstresponse->error_code = CDB2__ERROR_CODE__REJECTED;
+        }
+#endif
         /* Handle rejects from Server. */
         if (is_retryable(hndl->firstresponse->error_code) &&
             (hndl->snapshot_file || (!hndl->in_trans && !is_commit) ||
@@ -5732,6 +6294,7 @@ read_record:
             goto retry_queries;
         }
 
+        hndl->is_rejected = 0;
         if (hndl->firstresponse->error_code) {
             if (is_begin) {
                 hndl->in_trans = 0;
@@ -6322,12 +6885,6 @@ typedef struct SRVRecord {
     char dname[MAXCDNAME];
 } SRVRecord;
 
-#ifndef CDB2_BMS_SUFFIX
-#define CDB2_BMS_SUFFIX
-#endif
-static char cdb2_bmssuffix[128] = QUOTE(CDB2_BMS_SUFFIX);
-;
-
 static int bms_srv_lookup(char hosts[][CDB2HOSTNAME_LEN], const char *dbname, const char *tier, int *num_hosts,
                           int *num_same_room)
 {
@@ -6403,6 +6960,11 @@ static int bms_srv_lookup(char hosts[][CDB2HOSTNAME_LEN], const char *dbname, co
             far_nodes++;
         }
     }
+#ifdef CDB2API_TEST
+    for (int i = 0; i < *num_hosts; i++) {
+        printf("FINAL NODE no:%d host:%s near nodes:%d\n", i, hosts[i], near_nodes);
+    }
+#endif
     if (num_same_room)
         *num_same_room = near_nodes;
 
@@ -6483,6 +7045,11 @@ no_roomresult:
             *num_same_room = *num_hosts;
         return bms_ip_lookup(hosts, dbname, NULL, tier, num_hosts, NULL, *num_hosts);
     }
+#ifdef CDB2API_TEST
+    for (int i = 0; i < *num_hosts; i++) {
+        printf("FINAL NODE no:%d host:%s near nodes:%d\n", i, hosts[i], start_count);
+    }
+#endif
     return 0;
 }
 
@@ -6493,8 +7060,6 @@ static int comdb2db_get_dbhosts(cdb2_hndl_tp *hndl, const char *comdb2db_name, i
 {
     int find_shards =
         !!*num_shards; // boolean on whether we should be finding shards of a partition instead of nodes for a single db
-
-    use_bmsd = use_bmsd && !find_shards; // can only find shards via comdb2db.cfg currently
     int bmsd_rc = -1;
 
     if (use_bmsd && cdb2_has_room_distance)
@@ -6508,6 +7073,10 @@ static int comdb2db_get_dbhosts(cdb2_hndl_tp *hndl, const char *comdb2db_name, i
         return -1;
     }
 
+#ifdef CDB2API_TEST
+    if (cdb2_use_bmsd)
+        printf("Going ahead with comdb2db query");
+#endif
     if (!find_shards)
         *dbnum = 0;
     int n_bindvars = 3;
@@ -6680,6 +7249,12 @@ free_vars:
     CDB2SQLRESPONSE *sqlresponse = NULL;
     cdb2_hndl_tp tmp = {.sb = ss};
     rc = cdb2_read_record(&tmp, &p, &len, NULL);
+#ifdef CDB2API_TEST
+    if (fail_dbhosts_invalid_response) {
+        --fail_dbhosts_invalid_response;
+        rc = -1;
+    }
+#endif
     if (rc) {
         debugprint("cdb2_read_record rc = %d\n", rc);
         sbuf2close(ss);
@@ -6687,18 +7262,29 @@ free_vars:
                  "%s:%d  Invalid sql response from db %s \n", __func__,
                  __LINE__, comdb2db_name);
         free_events(&tmp);
+#ifdef CDB2API_TEST_DEBUG
+        printf("*** %s", hndl->errstr);
+#endif
         return -1;
     }
     if ((p != NULL) && (len != 0)) {
         sqlresponse = cdb2__sqlresponse__unpack(NULL, len, p);
     }
+#ifdef CDB2API_TEST
+    if (fail_dbhosts_bad_response) {
+        --fail_dbhosts_bad_response;
+        sqlresponse = NULL;
+    }
+#endif
     if ((len == 0) || (sqlresponse == NULL) || (sqlresponse->error_code != 0) ||
         (sqlresponse->response_type != RESPONSE_TYPE__COLUMN_NAMES &&
          sqlresponse->n_value != 1 && sqlresponse->value[0]->has_type != 1 &&
          sqlresponse->value[0]->type != 3)) {
-        snprintf(hndl->errstr, sizeof(hndl->errstr),
-                 "%s: Got bad response for %s query. Reply len: %d\n", __func__,
+        snprintf(hndl->errstr, sizeof(hndl->errstr), "%s: Got bad response for %s query. Reply len: %d\n", __func__,
                  comdb2db_name, len);
+#ifdef CDB2API_TEST_DEBUG
+        printf("*** %s", hndl->errstr);
+#endif
         sbuf2close(ss);
         free_events(&tmp);
         return -1;
@@ -6717,11 +7303,20 @@ free_vars:
     while (sqlresponse->response_type <= RESPONSE_TYPE__COLUMN_VALUES) {
         cdb2__sqlresponse__free_unpacked(sqlresponse, NULL);
         rc = cdb2_read_record(&tmp, &p, &len, NULL);
+#ifdef CDB2API_TEST
+        if (fail_dbhosts_cant_read_response) {
+            --fail_dbhosts_cant_read_response;
+            rc = -1;
+        }
+#endif
         if (rc) {
             snprintf(hndl->errstr, sizeof(hndl->errstr),
                      "%s: Can't read dbinfo response from %s \n", __func__,
                      comdb2db_name);
             sbuf2close(ss);
+#ifdef CDB2API_TEST_DEBUG
+            printf("*** %s", hndl->errstr);
+#endif
             free_events(&tmp);
             return -1;
         }
@@ -6885,8 +7480,17 @@ again:
     free(buf);
 
     rc = sbuf2fread((char *)&hdr, 1, sizeof(hdr), sb);
+#ifdef CDB2API_TEST
+    if (fail_dbinfo_invalid_header) {
+        --fail_dbinfo_invalid_header;
+        rc = -1;
+    }
+#endif
     if (rc != sizeof(hdr)) {
         snprintf(hndl->errstr, sizeof(hndl->errstr), "%s:%d  Invalid header from db %s \n", __func__, __LINE__, dbname);
+#ifdef CDB2API_TEST_DEBUG
+        printf("*** %s", hndl->errstr);
+#endif
         sbuf2close(sb);
         rc = -1;
         if (connection_was_cached && retry_dbinfo_on_cached_connection_failure)
@@ -6898,30 +7502,50 @@ again:
     hdr.compression = ntohl(hdr.compression);
     hdr.length = ntohl(hdr.length);
 
-    char *p = malloc(hdr.length);
+    CDB2DBINFORESPONSE *dbinfo_response = NULL;
+    char *p = NULL;
+    p = malloc(hdr.length);
     if (!p) {
-        sprintf(hndl->errstr, "%s: out of memory", __func__);
-        sbuf2close(sb);
-        rc = -1;
-        goto after_callback;
-    }
-
-    rc = sbuf2fread(p, 1, hdr.length, sb);
-    if (rc != hdr.length) {
-        snprintf(hndl->errstr, sizeof(hndl->errstr),
-                 "%s:%d  Invalid dbinfo response from db %s \n", __func__,
-                 __LINE__, dbname);
+        snprintf(hndl->errstr, sizeof(hndl->errstr), "%s:%d out of memory", __func__, __LINE__);
         sbuf2close(sb);
         free(p);
         rc = -1;
         goto after_callback;
     }
-    CDB2DBINFORESPONSE *dbinfo_response = cdb2__dbinforesponse__unpack(
-        NULL, hdr.length, (const unsigned char *)p);
+
+    rc = sbuf2fread(p, 1, hdr.length, sb);
+#ifdef CDB2API_TEST
+    if (fail_dbinfo_invalid_response) {
+        --fail_dbinfo_invalid_response;
+        rc = -1;
+    }
+#endif
+    if (rc != hdr.length) {
+        snprintf(hndl->errstr, sizeof(hndl->errstr),
+                 "%s:%d  Invalid dbinfo response from db %s \n", __func__,
+                 __LINE__, dbname);
+#ifdef CDB2API_TEST_DEBUG
+        printf("*** %s", hndl->errstr);
+#endif
+        sbuf2close(sb);
+        free(p);
+        rc = -1;
+        goto after_callback;
+    }
+    dbinfo_response = cdb2__dbinforesponse__unpack(NULL, hdr.length, (const unsigned char *)p);
+#ifdef CDB2API_TEST
+    if (fail_dbinfo_no_response) {
+        --fail_dbinfo_no_response;
+        dbinfo_response = NULL;
+    }
+#endif
 
     if (dbinfo_response == NULL) {
         sprintf(hndl->errstr, "%s: Got no dbinfo response from comdb2 database",
                 __func__);
+#ifdef CDB2API_TEST_DEBUG
+        printf("*** %s", hndl->errstr);
+#endif
         sbuf2close(sb);
         free(p);
         rc = -1;
@@ -6955,16 +7579,18 @@ after_callback:
     return rc;
 }
 
-static inline void only_read_config(cdb2_hndl_tp *hndl, int noLock,
-                                    int defaultOnly)
+static inline void only_read_config(cdb2_hndl_tp *hndl)
 {
-    read_available_comdb2db_configs(NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, noLock, defaultOnly, NULL,
-                                    NULL);
+    read_available_comdb2db_configs(NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
     set_cdb2_timeouts(hndl);
 }
 
 static int cdb2_get_dbhosts(cdb2_hndl_tp *hndl)
 {
+#ifdef CDB2API_TEST
+    ++num_get_dbhosts;
+#endif
+
     int use_bmsd = 0;
     char comdb2db_hosts[MAX_NODES][CDB2HOSTNAME_LEN];
     int comdb2db_ports[MAX_NODES];
@@ -7064,7 +7690,7 @@ static int cdb2_get_dbhosts(cdb2_hndl_tp *hndl)
     if (max_time < 0)
         max_time = 0;
 
-    use_bmsd = cdb2_use_bmsd;
+    use_bmsd = cdb2_use_bmsd && (*cdb2_bmssuffix != '\0') && !hndl->num_shards; // cannot find shards via bmsd yet
 retry:
     if (rc) {
         if (num_retry >= MAX_RETRIES || time(NULL) > max_time)
@@ -7146,6 +7772,10 @@ retry:
         /* Try dbinfo on same room first */
         for (i = 0; i < hndl->num_hosts_sameroom; i++) {
             int try_node = (node_seq + i) % hndl->num_hosts_sameroom;
+#ifdef CDB2API_TEST
+            if (cdb2_use_bmsd)
+                printf("Try node %d name %s master %d\n", try_node, hndl->hosts[try_node], hndl->master);
+#endif
             rc = cdb2_dbinfo_query(hndl, hndl->type, hndl->dbname, hndl->dbnum,
                                    hndl->hosts[try_node], hndl->hosts,
                                    hndl->ports, &hndl->master, &hndl->num_hosts,
@@ -7195,34 +7825,117 @@ const char *cdb2_dbname(cdb2_hndl_tp *hndl)
     return NULL;
 }
 
+struct db_info {
+    char name[DBNAME_LEN];
+    char hosts[MAX_NODES][CDB2HOSTNAME_LEN];
+    int ports[MAX_NODES];
+    int n_hosts;
+    int found;
+    int num;
+};
+
+static void hndl_set_sbuf(cdb2_hndl_tp *hndl, SBUF2 *sb)
+{
+    sbuf2settimeout(sb, hndl->socket_timeout, hndl->socket_timeout);
+    hndl->sb = sb;
+    hndl->num_set_commands_sent = 0;
+    hndl->sent_client_info = 0;
+}
+
+static int init_connection(cdb2_hndl_tp *hndl, SBUF2 *buf)
+{
+    if (send_reset(buf, 0) != 0) {
+        sbuf2close(buf);
+        return -1;
+    }
+    set_cdb2_timeouts(hndl);
+    hndl_set_sbuf(hndl, buf);
+#ifdef CDB2API_TEST
+    ++num_skip_dbinfo;
+#endif
+    return 0;
+}
+
+static SBUF2 *sockpool_get(cdb2_hndl_tp *hndl)
+{
+    SBUF2 *sb = NULL;
+    int use_local_cache;
+    set_cdb2_timeouts(hndl);
+    snprintf(hndl->newsql_typestr, sizeof(hndl->newsql_typestr), "comdb2/%s/%s/newsql/%s", hndl->dbname, hndl->type,
+             hndl->policy);
+    sb = cdb2_socket_pool_get(hndl, hndl->newsql_typestr, hndl->dbnum, NULL, &use_local_cache);
+    get_host_and_port_from_fd(sbuf2fileno(sb), hndl->cached_host, sizeof(hndl->cached_host), &hndl->cached_port);
+    return sb;
+}
+
+static void before_discovery(cdb2_hndl_tp *hndl)
+{
+    void *callbackrc;
+    cdb2_event *e = NULL;
+    while ((e = cdb2_next_callback(hndl, CDB2_BEFORE_DISCOVERY, e)) != NULL) {
+        int unused;
+        (void)unused;
+        /* return unresolved tier name (eg "default") on CDB2_BEFORE_DISCOVERY */
+        callbackrc = cdb2_invoke_callback(hndl, e, 1, CDB2_DBTYPE, hndl->type);
+        PROCESS_EVENT_CTRL_AFTER(hndl, e, unused, callbackrc);
+    }
+}
+
+static void after_discovery(cdb2_hndl_tp *hndl)
+{
+    void *callbackrc;
+    cdb2_event *e = NULL;
+    while ((e = cdb2_next_callback(hndl, CDB2_AFTER_DISCOVERY, e)) != NULL) {
+        int unused;
+        (void)unused;
+        callbackrc = cdb2_invoke_callback(hndl, e, 0);
+        PROCESS_EVENT_CTRL_AFTER(hndl, e, unused, callbackrc);
+    }
+}
+
+static int get_connection_int(cdb2_hndl_tp *hndl)
+{
+    only_read_config(hndl);
+    if (get_dbinfo)
+        return -1;
+    before_discovery(hndl);
+    SBUF2 *sb = sockpool_get(hndl);
+    after_discovery(hndl);
+    if (sb == NULL)
+        return -1;
+    return init_connection(hndl, sb);
+}
+
+static int get_connection(cdb2_hndl_tp *hndl)
+{
+    if (hndl->is_admin || (hndl->flags & CDB2_MASTER)) // don't grab from sockpool
+        return -1;
+    if (cdb2_use_env_vars) {
+        // If we read a value for the environment variable `COMDB2_CONFIG_DEFAULT_TYPE_<dbname>`, then we would have
+        // overwritten type=default with this override value before this point since it has the highest priority of all
+        // of the possible default type overrides (*db-specific override set in env* > db-specific override set in file
+        // > general override set in env > general override set in file).
+        //
+        // If we did not get a value for that environment variable, then we need to delay sockpool communication until
+        // we have read all given default type overrides, at which point we can resolve `default` with the highest
+        // priority of these values and then reach out to sockpool.
+        if (get_dbinfo || sockpool_enabled == -1 || hndl->sockpool_enabled == -1 ||
+            (!hndl->db_default_type_override_env && (cdb2cfg_override || default_type_override_env))) {
+            return -1;
+        }
+    } else if (get_dbinfo || sockpool_enabled == -1 || cdb2cfg_override) {
+        return -1;
+    }
+    int rc = get_connection_int(hndl);
+    return rc;
+}
+
 const char *cdb2_host(cdb2_hndl_tp *hndl)
 {
     if (hndl && hndl->connected_host >= 0) {
         return hndl->hosts[hndl->connected_host];
     }
     return NULL;
-}
-
-int cdb2_clone(cdb2_hndl_tp **handle, cdb2_hndl_tp *c_hndl)
-{
-    cdb2_hndl_tp *hndl;
-    *handle = hndl = calloc(1, sizeof(cdb2_hndl_tp));
-    strncpy(hndl->dbname, c_hndl->dbname, sizeof(hndl->dbname) - 1);
-    strncpy(hndl->cluster, c_hndl->cluster, sizeof(hndl->cluster) - 1);
-    strncpy(hndl->type, c_hndl->type, sizeof(hndl->type) - 1);
-    hndl->num_hosts = c_hndl->num_hosts;
-    hndl->dbnum = c_hndl->dbnum;
-    int i = 0;
-    for (i = 0; i < c_hndl->num_hosts; i++) {
-        strncpy(hndl->hosts[i], c_hndl->hosts[i], sizeof(hndl->hosts[i]) - 1);
-        hndl->ports[i] = c_hndl->ports[i];
-    }
-    hndl->master = c_hndl->master;
-    // don't copy fdb_hndl
-    if (log_calls)
-        fprintf(stderr, "%p> cdb2_clone(%p) => %p\n", (void *)pthread_self(),
-                c_hndl, hndl);
-    return 0;
 }
 
 static inline int is_machine_list(const char *type)
@@ -7270,7 +7983,7 @@ static int configure_from_literal(cdb2_hndl_tp *hndl, const char *type)
     assert(type_copy[0] == '@');
     char *s = type_copy + 1; // advance past the '@'
 
-    only_read_config(hndl, 0, 0);
+    only_read_config(hndl);
 
     char *machine;
     machine = strtok_r(s, ",", &eomachine);
@@ -7375,6 +8088,19 @@ static int set_up_ssl_params(cdb2_hndl_tp *hndl)
     else {
         hndl->c_sslmode = cdb2_c_ssl_mode;
         hndl->nid_dbname = cdb2_nid_dbname;
+    }
+
+    /* XXX-GET-DBINFO when client asks for SSL, learn server's SSL capability
+       from dbinfo if we haven't done so. We need dbinfo for 1) handling old
+       server versions which do not have the ssl bit in dbinfo; 2) figuring
+       out the host name for an SSL session in order for the session to be reused
+       correctly (i.e., if cluster nodes are configured with different certificates,
+       we would want to match a session to its corresponding host, and we get that
+       host information from dbinfo). There's a similar logic in process_ssl_set_command(). */
+    if (hndl->c_sslmode >= SSL_REQUIRE && (hndl->num_hosts == 0 && hndl->got_dbinfo == 0)) {
+        newsql_disconnect(hndl, hndl->sb, __LINE__);
+        hndl->got_dbinfo = 1;
+        cdb2_get_dbhosts(hndl);
     }
 
     if ((sslenv = getenv("SSL_CERT_PATH")) != NULL && sslenv[0] != '\0') {
@@ -7689,7 +8415,6 @@ int cdb2_open(cdb2_hndl_tp **handle, const char *dbname, const char *type,
               int flags)
 {
     cdb2_hndl_tp *hndl;
-    int rc = 0;
     void *callbackrc;
     cdb2_event *e = NULL;
 
@@ -7749,6 +8474,8 @@ int cdb2_open(cdb2_hndl_tp **handle, const char *dbname, const char *type,
         }
     }
 
+    hndl->pid = _PID;
+
     if (getenv("CDB2_DEBUG")) {
         hndl->debug_trace = 1;
         debugprint("debug trace enabled\n");
@@ -7770,10 +8497,20 @@ int cdb2_open(cdb2_hndl_tp **handle, const char *dbname, const char *type,
         strcpy(hndl->policy, (hndl->flags & CDB2_DIRECT_CPU) ? "dc" : "random_room");
     }
 
+    int rc = 0;
+
+    while ((e = cdb2_next_callback(hndl, CDB2_AFTER_HNDL_ALLOC, e)) != NULL) {
+        callbackrc = cdb2_invoke_callback(hndl, e, 0);
+        PROCESS_EVENT_CTRL_AFTER(hndl, e, rc, callbackrc);
+    }
+    if (rc != 0)
+        goto out;
+
     if (hndl->flags & CDB2_DIRECT_CPU) {
-        hndl->num_hosts = 1;
         /* Get defaults from comdb2db.cfg */
-        only_read_config(hndl, 0, 0);
+        only_read_config(hndl);
+        hndl->got_dbinfo = 1;
+        hndl->num_hosts = 1;
         strncpy(hndl->hosts[0], type, sizeof(hndl->hosts[0]) - 1);
         char *p = strchr(hndl->hosts[0], ':');
         if (p) {
@@ -7799,7 +8536,10 @@ int cdb2_open(cdb2_hndl_tp **handle, const char *dbname, const char *type,
             hndl->sockpool_enabled = db_host_info ? -1 : 0;
         }
 
-        rc = cdb2_get_dbhosts(hndl);
+        if (get_connection(hndl) != 0) {
+            hndl->got_dbinfo = 1;
+            rc = cdb2_get_dbhosts(hndl);
+        }
         if (rc)
             debugprint("cdb2_get_dbhosts returns %d\n", rc);
         if (rc == 0 && hndl->num_shards > 0) {
@@ -7817,6 +8557,16 @@ int cdb2_open(cdb2_hndl_tp **handle, const char *dbname, const char *type,
         rc = set_up_ssl_params(hndl);
         if (rc)
             debugprint("set_up_ssl_params returns %d\n", rc);
+
+        if (hndl->num_hosts == 0 && hndl->got_dbinfo == 0 && /* skip-dbinfo */
+            SSL_IS_PREFERRED(hndl->c_sslmode) && SSL_IS_OPTIONAL(hndl->c_sslmode) /* Prefer but not require */) {
+            /* XXX-GET-DBINFO Try to establish an SSL connection. If server supports SSL, we're all set.
+               If server understands our SSL negotiation protocol but does not have certificates, it'll send back
+               an ssl-unable packet. If server doesn't understand the SSL negotiation protocol (eg R6), it'll
+               close the connection, and we'll reconnect in plaintext. */
+            (void)try_ssl(hndl, hndl->sb);
+        }
+
         /*
          * Check and set user and password if they have been specified using
          * the environment variables.
@@ -7891,6 +8641,8 @@ int cdb2_open(cdb2_hndl_tp **handle, const char *dbname, const char *type,
     hndl->request_fp = CDB2_REQUEST_FP;
 
 out:
+    if (rc != 0 && hndl)
+        hndl->is_invalid = 1;
     if (log_calls) {
         fprintf(stderr, "%p> cdb2_open(dbname: \"%s\", type: \"%s\", flags: "
                         "%x) = %d => %p\n",
@@ -8313,6 +9065,31 @@ int cdb2_get_property(cdb2_hndl_tp *hndl, const char *key, char **value) {
 int cdb2_register_retry_callback(cdb2_hndl_tp *hndl, RETRY_CALLBACK f)
 {
     hndl->retry_clbk = f;
+    return 0;
+}
+
+void cdb2_set_identity(cdb2_hndl_tp *hndl, const void *identity)
+{
+    if (identity_cb)
+        identity_cb->set_identity(hndl, identity);
+}
+
+void cdb2_identity_create()
+{
+    if (identity_cb)
+        identity_cb->identity_create();
+}
+
+void cdb2_identity_destroy(int is_task_exit)
+{
+    if (identity_cb)
+        identity_cb->identity_destroy(is_task_exit);
+}
+
+int cdb2_identity_valid()
+{
+    if (identity_cb)
+        return identity_cb->identity_valid();
     return 0;
 }
 
