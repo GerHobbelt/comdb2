@@ -1171,7 +1171,7 @@ clipper_usage:
 
     /* Temporary message-trap to delete the stale backup stats from llmeta. */
     else if (tokcmp(tok, ltok, "delstalestats") == 0) {
-        SBUF2 *sb = sbuf2open(fileno(stdout), 0);
+        COMDB2BUF *sb = cdb2buf_open(fileno(stdout), 0);
         cleanup_stats(sb);
     } else if (tokcmp(tok, ltok, "mallocstats") == 0) {
 #if defined(_LINUX_SOURCE) && !defined(__APPLE__)
@@ -1878,7 +1878,8 @@ clipper_usage:
             extern int gbl_starttime;
             logmsg(LOGMSG_USER, "uptime                  %ds\n",
                    gbl_epoch_time - gbl_starttime);
-            logmsg(LOGMSG_USER, "readonly                %c\n", gbl_readonly ? 'Y' : 'N');
+            logmsg(LOGMSG_USER, "readonly                %c\n",
+                   (gbl_readonly || gbl_is_physical_replicant) ? 'Y' : 'N');
             logmsg(LOGMSG_USER, "num sql queries         %"PRId64"\n", gbl_nsql);
             logmsg(LOGMSG_USER, "num new sql queries     %"PRId64"\n", gbl_nnewsql);
             logmsg(LOGMSG_USER, "num ssl sql queries     %"PRId64"\n", gbl_nnewsql_ssl);
@@ -2168,6 +2169,28 @@ clipper_usage:
         int mclass = machine_class(hostname);
         const char *clstr = mach_class_class2name(mclass);
         logmsg(LOGMSG_USER, "machine_class for %s is %s\n", hostname, clstr);
+#ifdef COMDB2_TEST
+    } else if (tokcmp(tok, ltok, "test_allowed_class") == 0) {
+        char *physrep_host = NULL;
+        char *source_host = NULL;
+        tok = segtok(line, lline, &st, &ltok);
+        if (ltok == 0) {
+            logmsg(LOGMSG_ERROR, "test_allowed_class requires physrep_host & src_host\n");
+            return -1;
+        }
+        physrep_host = alloca(ltok + 1);
+        tokcpy(tok, ltok, physrep_host);
+        tok = segtok(line, lline, &st, &ltok);
+        if (ltok == 0) {
+            logmsg(LOGMSG_ERROR, "test_allowed_class requires physrep_host & src_host\n");
+            return -1;
+        }
+        source_host = alloca(ltok + 1);
+        tokcpy(tok, ltok, source_host);
+        int test_allowed_class(const char *physrep_host, const char *source_host);
+        int rtn = test_allowed_class(physrep_host, source_host);
+        logmsg(LOGMSG_USER, "test_allowed_class physrep=%s source=%s returns %d\n", physrep_host, source_host, rtn);
+#endif
     } else if (tokcmp(tok, ltok, "physrep_allowed_source") == 0) {
         char *dbname = NULL;
         char *hostname = NULL;
@@ -2658,7 +2681,11 @@ clipper_usage:
     else if (tokcmp(tok, ltok, "readonly") == 0) {
         gbl_readonly = 1;
     } else if (tokcmp(tok, ltok, "readwrite") == 0) {
-        gbl_readonly = 0;
+        if (gbl_is_physical_replicant) {
+            logmsg(LOGMSG_ERROR, "Physical-replicants are read-only\n");
+        } else {
+            gbl_readonly = 0;
+        }
     } else if (tokcmp(tok, ltok, "machine_cache") == 0) {
 
         /* machine_cache find <dbname> <class>
@@ -3266,7 +3293,7 @@ clipper_usage:
             char * table = NULL;
             if (ltok > 0)
                 table = tokdup(tok, ltok);
-            SBUF2 *sb = sbuf2open(fileno(stdout), 0);
+            COMDB2BUF *sb = cdb2buf_open(fileno(stdout), 0);
             handle_backout(sb, table);
             if(table) free(table);
         } else if(tokcmp(tok,ltok,"abort") == 0) {
@@ -4459,7 +4486,7 @@ clipper_usage:
             tok = segtok(line, lline, &st, &ltok);
             tokcpy0(tok, ltok, table, sizeof(table));
             FILE *f = io_override_get_std();
-            SBUF2 *sb = sbuf2open(fileno((f?f:stdout)), 0);
+            COMDB2BUF *sb = cdb2buf_open(fileno((f?f:stdout)), 0);
             handle_testcompr(sb, table);
         } else {
             logmsg(LOGMSG_USER,

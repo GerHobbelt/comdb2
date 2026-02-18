@@ -55,7 +55,7 @@
 #include "util.h"
 
 #include "sql.h"
-#include <sbuf2.h>
+#include <comdb2buf.h>
 #include <bdb_api.h>
 #include <bdb_cursor.h>
 #include <bdb_fetch.h>
@@ -344,12 +344,18 @@ static int trans_start_int(struct ireq *iq, tran_type *parent_trans,
 
 int trans_start_logical_sc(struct ireq *iq, tran_type **out_trans)
 {
-    return trans_start_int(iq, NULL, out_trans, 1, 1, NULL, 0);
+    int rc = trans_start_int(iq, NULL, out_trans, 1, 1, NULL, 0);
+    if (!rc)
+        (*out_trans)->no_distributed_commit = 1;
+    return rc;
 }
 
 int trans_start_logical_sc_with_force(struct ireq *iq, tran_type **out_trans)
 {
-    return trans_start_int(iq, NULL, out_trans, 1, 1, NULL, 1);
+    int rc = trans_start_int(iq, NULL, out_trans, 1, 1, NULL, 1);
+    if (!rc)
+        (*out_trans)->no_distributed_commit = 1;
+    return rc;
 }
 
 int trans_start_nonlogical(struct ireq *iq, void *parent_trans, tran_type **out_trans)
@@ -828,6 +834,9 @@ static int trans_commit_int(struct ireq *iq, void *trans, char *source_host, int
         }
     }
 
+    if (nowait)
+        bdb_trans_set_nowait(trans);
+
     int startms = comdb2_time_epochms();
     rc = trans_commit_seqnum_int(bdb_handle, thedb, iq, trans, &ss, logical, blkseq, blklen, blkkey, blkkeylen);
     int endms = comdb2_time_epochms();
@@ -890,13 +899,16 @@ static int trans_commit_int(struct ireq *iq, void *trans, char *source_host, int
 int trans_commit_logical(struct ireq *iq, void *trans, char *source_host, int timeoutms, int adaptive, void *blkseq,
                          int blklen, void *blkkey, int blkkeylen)
 {
-    return trans_commit_int(iq, trans, source_host, timeoutms, adaptive, 1, blkseq, blklen, blkkey, blkkeylen, 0, 0);
+    int wait = bdb_trans_should_wait(trans);
+    return trans_commit_int(iq, trans, source_host, timeoutms, adaptive, 1, blkseq, blklen, blkkey, blkkeylen, 0,
+                            !wait);
 }
 
 /* XXX i made this be the same as trans_commit_adaptive */
 int trans_commit(struct ireq *iq, void *trans, char *source_host)
 {
-    return trans_commit_int(iq, trans, source_host, -1, 1, 0, NULL, 0, NULL, 0, 0, 0);
+    int wait = bdb_trans_should_wait(trans);
+    return trans_commit_int(iq, trans, source_host, -1, 1, 0, NULL, 0, NULL, 0, 0, !wait);
 }
 
 int trans_commit_timeout(struct ireq *iq, void *trans, char *source_host, int timeoutms)
@@ -906,7 +918,8 @@ int trans_commit_timeout(struct ireq *iq, void *trans, char *source_host, int ti
 
 int trans_commit_adaptive(struct ireq *iq, void *trans, char *source_host)
 {
-    return trans_commit_int(iq, trans, source_host, -1, 1, 0, NULL, 0, NULL, 0, 1, 0);
+    int wait = bdb_trans_should_wait(trans);
+    return trans_commit_int(iq, trans, source_host, -1, 1, 0, NULL, 0, NULL, 0, 1, !wait);
 }
 
 int trans_commit_nowait(struct ireq *iq, void *trans, char *source_host)
@@ -3087,7 +3100,7 @@ static int threaddump_callback(void)
 }
 
 /* callback to accept application socket */
-static int appsock_callback(void *bdb_handle, SBUF2 *sb)
+static int appsock_callback(void *bdb_handle, COMDB2BUF *sb)
 {
     struct dbenv *dbenv;
 
@@ -3097,7 +3110,7 @@ static int appsock_callback(void *bdb_handle, SBUF2 *sb)
     return 0;
 }
 
-static int admin_appsock_callback(void *bdb_handle, SBUF2 *sb)
+static int admin_appsock_callback(void *bdb_handle, COMDB2BUF *sb)
 {
     struct dbenv *dbenv;
 

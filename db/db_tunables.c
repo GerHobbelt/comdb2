@@ -392,6 +392,7 @@ extern int gbl_noleader_retry_poll_ms;
 
 extern char *gbl_iam_dbname;
 extern char *gbl_iam_base_bri;
+extern char *gbl_iam_metrics_namespace;
 
 /* util/ctrace.c */
 extern int nlogs;
@@ -471,6 +472,8 @@ extern int gbl_debug_create_master_entry;
 extern int eventlog_nkeep;
 extern int gbl_debug_systable_locks;
 extern int gbl_assert_systable_locks;
+extern int gbl_assert_no_schemalk_in_distributed_commit;
+extern int gbl_replicant_poll_on_sc;
 extern int gbl_track_curtran_gettran_locks;
 extern int gbl_permit_small_sequences;
 extern int gbl_debug_sleep_in_sql_tick;
@@ -518,7 +521,6 @@ extern int gbl_physrep_i_am_metadb;
 extern int gbl_physrep_keepalive_v2;
 extern int gbl_physrep_keepalive_freq_sec;
 extern int gbl_physrep_max_candidates;
-extern int gbl_physrep_max_pending_replicants;
 extern int gbl_physrep_reconnect_penalty;
 extern int gbl_physrep_reconnect_interval;
 extern int gbl_physrep_shuffle_host_list;
@@ -590,6 +592,8 @@ int gbl_incoherent_clnt_wait = 10;
 int gbl_new_leader_duration = 3;
 extern int gbl_transaction_grace_period;
 extern int gbl_partition_sc_reorder;
+extern int gbl_retro_tpt;
+extern int gbl_retro_tpt_verbose;
 extern int gbl_dohsql_joins;
 extern int gbl_altersc_latency;
 extern int gbl_altersc_delay_usec;

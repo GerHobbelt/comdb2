@@ -81,6 +81,18 @@ void set_cdb2api_test_dbname_cfg(const char *);
 struct cdb2_hndl;
 const char *get_default_cluster(void);
 const char *get_default_cluster_hndl(struct cdb2_hndl *);
+int get_gbl_event_version(void);
+
+void cdb2_set_max_retries(int max_retries);
+void cdb2_set_min_retries(int min_retries);
+
+void cdb2_cluster_info(cdb2_hndl_tp *hndl, char **cluster, int *ports, int max, int *count);
+const char *cdb2_cnonce(cdb2_hndl_tp *hndl);
+int cdb2_snapshot_file(cdb2_hndl_tp *hndl, int *file, int *offset);
+void cdb2_dump_ports(cdb2_hndl_tp *hndl, FILE *out);
+
+// Defined in Bloomberg plugins, not used in OSS builds/tests.
+void list_installed_addons(const char ***installed, int *ninstalls);
 
 #if defined __cplusplus
 }

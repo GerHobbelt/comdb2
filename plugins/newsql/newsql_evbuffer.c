@@ -133,6 +133,7 @@ static void free_newsql_appdata_evbuffer(struct newsql_appdata_evbuffer *appdata
     if (appdata->query) {
         cdb2__query__free_unpacked(appdata->query, &pb_alloc);
         appdata->query = NULL;
+        clnt->externalAuthUser = NULL;
     }
     sqlwriter_free(appdata->writer);
     shutdown(fd, SHUT_RDWR);
@@ -170,6 +171,7 @@ static int newsql_done_cb(struct sqlclntstate *clnt)
             cdb2__query__free_unpacked(appdata->query, &pb_alloc);
         }
         appdata->query = NULL;
+        clnt->externalAuthUser = NULL;
         evtimer_once(appdata->base, rd_hdr, appdata);
     } else {
         appdata->cleanup_ev = event_new(appdata->base, -1, 0, newsql_cleanup, appdata);
@@ -606,7 +608,8 @@ static void timed_out_waiting_for_leader(struct sqlclntstate *clnt)
     logmsg(LOGMSG_USER, "%s: query timeout waiting for election waited:%lds fd:%d\n",
            __func__, diff.tv_sec, appdata->fd);
     free_dispatch_sql_arg(d);
-    free_newsql_appdata_evbuffer(appdata);
+    appdata->cleanup_ev = event_new(appdata->base, -1, 0, newsql_cleanup, appdata);
+    event_active(appdata->cleanup_ev, 0, 0);
 }
 
 static void wait_for_leader(struct newsql_appdata_evbuffer *appdata, newsql_loop_result incoherent)
@@ -723,12 +726,17 @@ static void process_query(struct newsql_appdata_evbuffer *appdata)
         sql_enable_timeout(appdata->writer, clnt->query_timeout);
     }
     sql_enable_heartbeat(appdata->writer);
-    if (clnt->is_tagged) {
+
+    if (incoherent) {
+        if (clnt->is_tagged) {
+            goto err;
+        } else {
+            wait_for_leader(appdata, incoherent);
+        }
+    } else if (clnt->is_tagged) {
         if (dispatch_tagged(clnt) != 0) {
             goto err;
         }
-    } else if (incoherent) {
-        wait_for_leader(appdata, incoherent);
     } else if (dispatch_client(appdata) != 0) {
 err:    free_newsql_appdata_evbuffer(appdata);
     }

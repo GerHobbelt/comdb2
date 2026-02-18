@@ -23,6 +23,8 @@
 #include "tcl.h"
 #include "tclcdb2.h"
 #include "cdb2api.h"
+#include "cdb2api_int.h"
+#include "cdb2api_test.h"
 
 /*
  * NOTE: Flag values for the <pkg>_Unload callback function (Tcl 8.5+).
@@ -2256,7 +2258,7 @@ static int tclcdb2ObjCmd(
 	    break;
 	}
 	case OPT_CONFIGURE: {
-	    const char *config;
+	    char *config;
 	    int useFile = 0, reset = 0;
 
 	    if ((objc < 3) || (objc > 5)) {

@@ -617,7 +617,7 @@ void *thd_req(void *vthd)
             thd->iq->ixstepcnt = 0;
 
             if (thd->iq->dbglog_file) {
-                sbuf2close(thd->iq->dbglog_file);
+                cdb2buf_close(thd->iq->dbglog_file);
                 thd->iq->dbglog_file = NULL;
             }
             if (thd->iq->nwrites) {
@@ -802,13 +802,22 @@ static int reterr(intptr_t curswap, struct thd *thd, struct ireq *iq, int rc)
                         iq->sb = NULL;
                     }
                 }
-                pool_relablk(p_reqs, iq);
+                if (!iq->ipc_sndbak) {
+                    pool_relablk(p_reqs, iq);
+                    iq = NULL;
+                }
             }
         }
         UNLOCK(&lock);
     }
     if (iq && iq->ipc_sndbak) {
         iq->ipc_sndbak(iq, rc, iq->p_buf_out_end - iq->p_buf_out_start);
+        LOCK(&lock)
+        {
+            pool_relablk(p_reqs, iq);
+        }
+        UNLOCK(&lock);
+
     }
     else if (comdb2_ipc_sndbak && curswap) {
         /* curswap is just a pointer to the buffer */
@@ -882,7 +891,7 @@ int handle_buf_block_offload(struct dbenv *dbenv, uint8_t *p_buf,
     return rc;
 }
 
-int handle_socket_long_transaction(struct dbenv *dbenv, SBUF2 *sb,
+int handle_socket_long_transaction(struct dbenv *dbenv, COMDB2BUF *sb,
                                    uint8_t *p_buf, const uint8_t *p_buf_end,
                                    int debug, char *frommach, int frompid,
                                    char *fromtask)
@@ -922,7 +931,7 @@ int handled_queue;
 
 int q_reqs_len(void) { return q_reqs.count; }
 
-static int init_ireq_legacy(struct dbenv *dbenv, struct ireq *iq, SBUF2 *sb,
+static int init_ireq_legacy(struct dbenv *dbenv, struct ireq *iq, COMDB2BUF *sb,
                             uint8_t *p_buf, const uint8_t *p_buf_end, int debug,
                             char *frommach, int frompid, char *fromtask,
                             osql_sess_t *sorese, int qtype, void *data_hndl,
@@ -1058,7 +1067,7 @@ static int init_ireq_legacy(struct dbenv *dbenv, struct ireq *iq, SBUF2 *sb,
 
 int gbl_handle_buf_add_latency_ms = 0;
 
-int handle_buf_main2(struct dbenv *dbenv, SBUF2 *sb, const uint8_t *p_buf,
+int handle_buf_main2(struct dbenv *dbenv, COMDB2BUF *sb, const uint8_t *p_buf,
                      const uint8_t *p_buf_end, int debug, char *frommach,
                      int frompid, char *fromtask, osql_sess_t *sorese,
                      int qtype, void *data_hndl, int luxref,
@@ -1351,7 +1360,7 @@ int handle_buf_main2(struct dbenv *dbenv, SBUF2 *sb, const uint8_t *p_buf,
     return 0;
 }
 
-int handle_buf_main(struct dbenv *dbenv, SBUF2 *sb, const uint8_t *p_buf,
+int handle_buf_main(struct dbenv *dbenv, COMDB2BUF *sb, const uint8_t *p_buf,
                     const uint8_t *p_buf_end, int debug, char *frommach,
                     int frompid, char *fromtask, osql_sess_t *sorese, int qtype,
                     void *data_hndl, int luxref, unsigned long long rqid, 

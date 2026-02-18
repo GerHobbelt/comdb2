@@ -625,7 +625,7 @@ void *sp_column_ptr(struct response_data *arg, int col, int type, size_t *len)
         case DBTYPES_CSTRING:
             cs = lua_touserdata(L, idx);
             c = cs->val;
-            *len = strlen(c);
+            *len = cs->len;
             break;
         default:
             c = (char *)luabb_tostring_noerr(L, idx);
@@ -2201,6 +2201,7 @@ static int stmt_bind_int(Lua lua, sqlite3_stmt *stmt, int name, int value)
     intv_t *i;
     datetime_t *d;
     int type;
+    size_t l;
     if ((type = luabb_dbtype(lua, value)) > DBTYPES_MINTYPE) {
         if (luabb_isnull(lua, value)) {
             return sqlite3_bind_null(stmt, position);
@@ -2210,8 +2211,8 @@ static int stmt_bind_int(Lua lua, sqlite3_stmt *stmt, int name, int value)
     switch (type) {
     case DBTYPES_LNIL: return sqlite3_bind_null(stmt, position);
     case DBTYPES_LSTRING:
-        c = lua_tostring(lua, value);
-        return sqlite3_bind_text(stmt, position, c, strlen(c), NULL);
+        c = lua_tolstring(lua, value, &l);
+        return sqlite3_bind_text(stmt, position, c, l, NULL);
     case DBTYPES_LNUMBER:
         return sqlite3_bind_double(stmt, position, lua_tonumber(lua, value));
     case DBTYPES_INTEGER:
@@ -2220,7 +2221,8 @@ static int stmt_bind_int(Lua lua, sqlite3_stmt *stmt, int name, int value)
         return sqlite3_bind_double(stmt, position, ((lua_real_t *)p)->val);
     case DBTYPES_CSTRING:
         c = ((lua_cstring_t *)p)->val;
-        return sqlite3_bind_text(stmt, position, c, strlen(c), NULL);
+        l = ((lua_cstring_t *)p)->len;
+        return sqlite3_bind_text(stmt, position, c, l, NULL);
     case DBTYPES_BLOB:
         b = &((lua_blob_t *)p)->val;
         return sqlite3_bind_blob(stmt, position, b->data, b->length, NULL);
@@ -2758,6 +2760,11 @@ static void reset_stmts(SP sp)
 static int db_begin(Lua L)
 {
     luaL_checkudata(L, 1, dbtypes.db);
+
+    // Reset effects counters for this transaction
+    SP sp = getsp(L);
+    reset_query_effects(sp->clnt, 0, 0);
+
     int rc;          // begin rc
     const char *err; // logic err - terminate lua prog
     if ((err = db_begin_int(L, &rc)) == NULL) return push_and_return(L, rc);
@@ -2767,6 +2774,21 @@ static int db_begin(Lua L)
 static int db_commit(Lua L)
 {
     luaL_checkudata(L, 1, dbtypes.db);
+
+    int nargs = lua_gettop(L);
+    luaL_argcheck(L, nargs <= 2, 2, "too many arguments");
+
+    int with_effects = 0;
+
+    if (nargs == 2) {
+        luaL_argcheck(L, lua_istable(L, 2), 2, "table expected");
+        lua_getfield(L, 2, "with_effects");
+        lua_remove(L, -2);
+        luaL_argcheck(L, lua_isboolean(L, -1), 2, "with_effects must be a boolean");
+        with_effects = lua_toboolean(L, -1);
+    }
+
+    // Commit
     SP sp = getsp(L);
     reset_consumer_cursor(sp);
     if (sp->in_parent_trans) { // explicit commit w/o begin
@@ -2774,8 +2796,30 @@ static int db_commit(Lua L)
     }
     int rc;          // commit rc
     const char *err; // logic err - terminate lua prog
-    if ((err = db_commit_int(L, &rc)) == NULL) return push_and_return(L, rc);
-    return luaL_error(L, err);
+    if ((err = db_commit_int(L, &rc)) != NULL) {
+        return luaL_error(L, err);
+    }
+    lua_pushinteger(L, rc);
+
+    // Create effect table
+    if (with_effects) {
+        struct query_effects *eff = &sp->clnt->effects;
+        int num_affected = eff->num_inserted + eff->num_updated + eff->num_deleted;
+        lua_createtable(L, 0, 5);
+        lua_pushinteger(L, num_affected);
+        lua_setfield(L, -2, "num_affected");
+        lua_pushinteger(L, eff->num_selected);
+        lua_setfield(L, -2, "num_selected");
+        lua_pushinteger(L, eff->num_updated);
+        lua_setfield(L, -2, "num_updated");
+        lua_pushinteger(L, eff->num_deleted);
+        lua_setfield(L, -2, "num_deleted");
+        lua_pushinteger(L, eff->num_inserted);
+        lua_setfield(L, -2, "num_inserted");
+        return 2;
+    }
+
+    return 1;
 }
 
 static int db_rollback(Lua L)
@@ -2961,8 +3005,10 @@ static void copy_comdb2_type(lua_State *lua1, lua_State *lua2, int index,
         copy_type(dbtypes.cstring, lua_cstring_t);
         if (f1->is_null) {
             f2->val = NULL;
+            f2->len = 0;
         } else {
             f2->val = strdup(f1->val);
+            f2->len = f1->len;
         }
     } else if (luabb_istype(lua1, index, DBTYPES_BLOB)) {
         copy_type(dbtypes.blob, lua_blob_t);
@@ -3525,7 +3571,12 @@ static int dbstmt_fetch(Lua lua)
     }
     setup_first_sqlite_step(sp, dbstmt, 1);
     int rc = stmt_sql_step(lua, dbstmt);
-    if (rc == SQLITE_ROW) return 1;
+    if (rc == SQLITE_ROW) {
+        sp->clnt->effects.num_selected++;
+        sp->clnt->log_effects.num_selected++;
+        sp->clnt->nrows++;
+        return 1;
+    }
     donate_stmt(sp, dbstmt);
     return 0;
 }
@@ -4514,6 +4565,7 @@ static int db_setnull(Lua lua)
         c = (lua_cstring_t *)t;
         free(c->val);
         c->val = NULL;
+        c->len = 0;
         break;
     case DBTYPES_BLOB:
         b = (lua_blob_t *)t;
@@ -5933,7 +5985,7 @@ static int push_param(Lua L, struct sqlclntstate *clnt, int64_t index)
         case CLIENT_REAL: return push_real_array(L, &p);
         }
         return -1;
-    }
+    }       
     switch (p.type) {
     case CLIENT_INT:
     case CLIENT_UINT: luabb_pushinteger(L, p.u.i); break;

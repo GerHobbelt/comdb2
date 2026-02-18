@@ -1856,10 +1856,6 @@ REGISTER_TUNABLE("physrep_max_candidates",
                  "new physical replicant during registration. (Default: 6)",
                  TUNABLE_INTEGER, &gbl_physrep_max_candidates, 0, NULL,
                  NULL, NULL, NULL);
-REGISTER_TUNABLE("physrep_max_pending_replicants",
-                 "There can be no more than this many physical replicants in "
-                 "pending state. (Default: 10)",
-                 TUNABLE_INTEGER, &gbl_physrep_max_pending_replicants, 0, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("physrep_metadb_host", "List of physical replication metadb cluster hosts.", TUNABLE_STRING,
                  &gbl_physrep_metadb_host, READONLY, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("physrep_metadb_name", "Physical replication metadb cluster name.",
@@ -2285,6 +2281,15 @@ REGISTER_TUNABLE("assert_systable_locks",
                  "(Default: off)",
                  TUNABLE_BOOLEAN, &gbl_assert_systable_locks, EXPERIMENTAL | INTERNAL, NULL, NULL, NULL, NULL);
 
+REGISTER_TUNABLE("assert_no_schemalk_in_distributed_commit",
+                 "Assert that no schemalk is held during distributed commit.  "
+                 "(Default: off)",
+                 TUNABLE_BOOLEAN, &gbl_assert_no_schemalk_in_distributed_commit, INTERNAL, NULL, NULL, NULL, NULL);
+
+REGISTER_TUNABLE("replicant_poll_on_sc",
+                 "Replicant polls on sc to tease out reads-follows-writes issues.  (Default: off)", TUNABLE_BOOLEAN,
+                 &gbl_replicant_poll_on_sc, INTERNAL, NULL, NULL, NULL, NULL);
+
 REGISTER_TUNABLE("track_curtran_gettran_locks", "Stack-trace curtran_gettran threads at lock-get.  (Default: off)",
                  TUNABLE_BOOLEAN, &gbl_track_curtran_gettran_locks, EXPERIMENTAL | INTERNAL, NULL, NULL, NULL, NULL);
 
@@ -2423,8 +2428,8 @@ REGISTER_TUNABLE("authorization_cache_ageout", "Max age of authorization cache (
 REGISTER_TUNABLE("iam_usermetric_verbosity", "IAM user metric verbosity [Default: 0 (off)]", TUNABLE_INTEGER,
                  &gbl_iam_verbosity, 0, NULL, NULL, NULL, NULL);
 
-REGISTER_TUNABLE("iam_decision_history", "Enable IAM decision history [Default: 0 (off)]", TUNABLE_INTEGER,
-                 &gbl_iam_decision_history, 0, NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("iam_decision_history", "Enable IAM decision history [Default: 1 (on)]", TUNABLE_INTEGER,
+                 &gbl_iam_decision_history, 1, NULL, NULL, NULL, NULL);
 
 REGISTER_TUNABLE("iam_allow_sp_resource", "Allow stored-procedure as IAM resource [Default: 1 (on)]", TUNABLE_INTEGER,
                  &gbl_use_sp_resource, 0, NULL, NULL, NULL, NULL);
@@ -2519,6 +2524,12 @@ REGISTER_TUNABLE("transaction_grace_period",
 
 REGISTER_TUNABLE("partition_sc_reorder", "If the schema change is serialized for a partition, run current shard last",
                  TUNABLE_BOOLEAN, &gbl_partition_sc_reorder, 0, NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("partition_retroactively",
+                 "Disable/enable time partition syntax to retroactively partition an existing table (Default: ON)",
+                 TUNABLE_BOOLEAN, &gbl_retro_tpt, 0, NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("partition_retroactively_verbose",
+                 "Disable/enable data routing debugging for retroactively time partitioning (Default: OFF)",
+                 TUNABLE_BOOLEAN, &gbl_retro_tpt_verbose, 0, NULL, NULL, NULL, NULL);
 
 REGISTER_TUNABLE("dohsql_joins", "Enable to support joins in parallel sql execution (default: on)", TUNABLE_BOOLEAN,
                  &gbl_dohsql_joins, 0, NULL, NULL, NULL, NULL);
@@ -2566,6 +2577,10 @@ REGISTER_TUNABLE("iam_dbname",
 REGISTER_TUNABLE("iam_base_bri",
                  "base resource identifier for IAM",
                  TUNABLE_STRING, &gbl_iam_base_bri, READEARLY | READONLY, NULL,
+                 NULL, NULL, NULL);
+REGISTER_TUNABLE("iam_metrics_namespace",
+                 "metrics namespace for IAM user metrics (default: comdb2-iam)",
+                 TUNABLE_STRING, &gbl_iam_metrics_namespace, READEARLY | READONLY, NULL,
                  NULL, NULL, NULL);
 REGISTER_TUNABLE("queue_nonodh_scan_limit", "For comdb2_queues, stop queue scan at this depth (Default: 10000)", TUNABLE_INTEGER, &gbl_nonodh_queue_scan_limit, 0, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("always_request_log_req", "Always request the next log record on replicant if there is a gap (default: off)", TUNABLE_BOOLEAN, &gbl_always_request_log_req, 0, NULL, NULL, NULL, NULL);
