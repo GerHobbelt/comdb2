@@ -3524,9 +3524,16 @@ static int memcpy_evbuffer(struct evbuffer *flush_buf, struct event_info *e, int
     return 0;
 }
 
+static void libevent_fatal_cb(int err)
+{
+    logmsg(LOGMSG_FATAL, "received fatal error %d from libevent, aborting\n", err);
+    abort();
+}
+
 /* All you base are belong to me.. */
 static void setup_bases(void)
 {
+    event_set_fatal_callback(libevent_fatal_cb);
     init_base(&base_thd, &base, "main");
     if (dedicated_timer) {
         gettimeofday(&timer_tick, NULL);
@@ -3554,8 +3561,8 @@ static void setup_bases(void)
             gettimeofday(&appsock_tick[i], NULL);
             char thdname[16];
             snprintf(thdname, sizeof(thdname), "appsock:%d", i);
-            //priorities: 0 => timer-tick;  1 => free-connection;  2 => process-connection
-            init_base_priority(&appsock_thd[i], &appsock_base[i], strdup(thdname), 3, &appsock_tick[i]);
+            //priorities: 0 => timer-tick;  1 => free-connection;  2 => process-connection; 2 => Default priority
+            init_base_priority(&appsock_thd[i], &appsock_base[i], strdup(thdname), 4, &appsock_tick[i]);
         }
     } else {
         for (int i = 0; i < NUM_APPSOCK_RD; ++i) {
@@ -4069,6 +4076,8 @@ struct event_base *get_main_event_base(void)
     return base;
 }
 
+int gbl_admin_revsql = 0;
+
 void do_revconn_evbuffer(int fd, short what, void *data)
 {
     check_base_thd();
@@ -4088,6 +4097,15 @@ void do_revconn_evbuffer(int fd, short what, void *data)
     if (gbl_revsql_debug) {
         logmsg(LOGMSG_USER, "revconn: %s: Received 'newsql' request over 'reversesql' connection fd:%d\n", __func__, fd);
     }
+
+    int admin = gbl_admin_revsql;
+    if (should_reject_request(admin ? '@' : 'n')) {
+        logmsg(LOGMSG_USER, "revconn: %s: Rejecting 'newsql' request over 'reversesql' connection\n", __func__);
+        evbuffer_free(buf);
+        shutdown_close(fd);
+        return;
+    }
+
     struct sockaddr_in addr;
     socklen_t laddr = sizeof(addr);
     getsockname(fd, (struct sockaddr *)&addr, &laddr);

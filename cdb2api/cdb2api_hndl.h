@@ -107,6 +107,8 @@ struct cdb2_ssl_sess {
 };
 typedef struct cdb2_ssl_sess cdb2_ssl_sess;
 
+#define TYPESTR_LEN DBNAME_LEN + TYPE_LEN + POLICY_LEN + 16
+
 struct cdb2_hndl {
     char dbname[DBNAME_LEN];
     char cluster[64];
@@ -130,14 +132,10 @@ struct cdb2_hndl {
     int is_retry;
     int is_chunk;
     int is_set;
-    char newsql_typestr[DBNAME_LEN + TYPE_LEN + POLICY_LEN + 16];
+    char newsql_typestr[TYPESTR_LEN];
     char policy[POLICY_LEN];
     int master;
     int connected_host;
-    char *query;
-    char *query_hint;
-    char *hint;
-    int use_hint;
     int flags;
     char errstr[1024];
     cnonce_t cnonce;
@@ -198,6 +196,8 @@ struct cdb2_hndl {
     int connect_timeout;
     int comdb2db_timeout;
     int socket_timeout;
+    int sockpool_send_timeoutms;
+    int sockpool_recv_timeoutms;
     int request_fp; /* 1 if requesting the fingerprint; 0 otherwise. */
     cdb2_event *events;
     // Protobuf allocator data used only for row data i.e. lastresponse
@@ -212,6 +212,7 @@ struct cdb2_hndl {
     int is_child_hndl;
     CDB2SQLQUERY__IdentityBlob *id_blob;
     struct cdb2_stmt_types *stmt_types;
+    RETRY_CALLBACK retry_clbk;
 };
 
 #endif

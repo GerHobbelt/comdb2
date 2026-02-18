@@ -247,7 +247,6 @@ extern int gbl_long_read_threshold;
 extern int gbl_always_ack_fills;
 extern int gbl_verbose_fills;
 extern int gbl_getlock_latencyms;
-extern int gbl_last_locked_seqnum;
 extern int gbl_set_coherent_state_trace;
 extern int gbl_incoherent_slow_inactive_timeout;
 extern int gbl_max_incoherent_slow;
@@ -345,6 +344,7 @@ extern int gbl_ufid_dbreg_test;
 extern int gbl_debug_add_replication_latency;
 extern int gbl_javasp_early_release;
 extern int gbl_debug_drop_nth_rep_message;
+extern int gbl_broadcast_newmaster;
 extern int gbl_fdb_emulate_old;
 
 extern long long sampling_threshold;
@@ -484,6 +484,7 @@ extern int gbl_fdb_io_error_retries;
 extern int gbl_fdb_io_error_retries_phase_1;
 extern int gbl_fdb_io_error_retries_phase_2_poll;
 extern int gbl_fdb_auth_enabled;
+extern int gbl_fdb_auth_error;
 extern int gbl_debug_invalid_genid;
 
 /* Tranlog */
@@ -541,6 +542,8 @@ extern int gbl_revsql_force_rte;
 extern int gbl_revsql_fake_connect_failure;
 extern int gbl_connect_remote_rte;
 extern int gbl_reverse_hosts_v2;
+extern int gbl_admin_revsql;
+extern int gbl_revconn_rdtimeout;
 
 int gbl_debug_tmptbl_corrupt_mem;
 int gbl_group_concat_mem_limit; /* 0 implies allow upto SQLITE_MAX_LENGTH,
@@ -589,6 +592,8 @@ extern int gbl_sql_recover_time;
 extern int gbl_legacy_requests_verbose;
 extern int gbl_long_request_ms;
 extern int gbl_nonodh_queue_scan_limit;
+extern int gbl_sql_row_delay_msecs;
+extern int gbl_thread_wait_sec;
 
 extern void set_snapshot_impl(snap_impl_enum impl);
 extern const char *snap_impl_str(snap_impl_enum impl);

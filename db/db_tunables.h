@@ -496,8 +496,7 @@ REGISTER_TUNABLE("enable_prefault_udp", "Send lossy prefault requests to replica
 REGISTER_TUNABLE("enable_selectv_range_check",
                  "If set, SELECTV will send ranges for verification, not every "
                  "touched record. (Default: off)",
-                 TUNABLE_BOOLEAN, &gbl_selectv_rangechk, NOARG, NULL, NULL,
-                 NULL, NULL);
+                 TUNABLE_BOOLEAN, &gbl_selectv_rangechk, NOARG | READONLY, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("disable_selectv_range_check",
                  "Disables 'enable_selectv_range_check'", TUNABLE_BOOLEAN,
                  &gbl_selectv_rangechk, INVERSE_VALUE | NOARG, NULL, NULL, NULL,
@@ -597,6 +596,8 @@ REGISTER_TUNABLE("foreign_db_resolve_local", NULL, TUNABLE_BOOLEAN,
                  NULL, NULL, NULL);
 REGISTER_TUNABLE("foreign_db_auth_enabled", "Redirect extern auth data to remote server. (Default: on)",
                  TUNABLE_BOOLEAN, &gbl_fdb_auth_enabled, NOARG, NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("foreign_db_auth_error", "Error out on fdb access without auth being enabled. (Default: off)",
+                 TUNABLE_BOOLEAN, &gbl_fdb_auth_error, NOARG, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("fullrecovery",
                  "Attempt to run database "
                  "recovery from the beginning of "
@@ -1498,6 +1499,10 @@ REGISTER_TUNABLE("debug_drop_nth_rep_message", "Drop the Nth replication message
                  "for testing purposes (Default: 0)", TUNABLE_INTEGER,
                  &gbl_debug_drop_nth_rep_message, EXPERIMENTAL | INTERNAL, NULL,
                  NULL, NULL, NULL);
+REGISTER_TUNABLE("broadcast_newmaster",
+                 "Broadcast new-master periodically.  "
+                 "(Default: on)",
+                 TUNABLE_BOOLEAN, &gbl_broadcast_newmaster, EXPERIMENTAL | INTERNAL, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE(
     "max_clientstats",
     "Max number of client stats stored in comdb2_clientstats. (Default: 10000)",
@@ -1603,10 +1608,6 @@ REGISTER_TUNABLE("max_apply_dequeue",
                  "Limit apply-processing to this many per "
                  "loop.  this many times.  (Default: 100000)",
                  TUNABLE_INTEGER, &gbl_max_apply_dequeue,
-                 EXPERIMENTAL | INTERNAL, NULL, NULL, NULL, NULL);
-REGISTER_TUNABLE("last_locked_seqnum",
-                 "Broadcast last-locked variable as seqnum.  (Default: on)",
-                 TUNABLE_BOOLEAN, &gbl_last_locked_seqnum,
                  EXPERIMENTAL | INTERNAL, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("rep_getlock_latency",
                  "Sleep on replicant before getting locks.  (Default: 0)",
@@ -1940,6 +1941,10 @@ REGISTER_TUNABLE("revsql_host_refresh_freq_sec", "The frequency at which the "
                  "reverse connection host list will be refreshed (Default: 5secs)",
                  TUNABLE_INTEGER, &gbl_revsql_host_refresh_freq_sec, EXPERIMENTAL | INTERNAL,
                  NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("admin_revsql", "Run revsql sessions as admin.  (Default: Off)", TUNABLE_BOOLEAN, &gbl_admin_revsql, 0,
+                 NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("revconn_rdtimeout", "Initial ms timeout for revconn connections.  (Default: 100)", TUNABLE_INTEGER,
+                 &gbl_revconn_rdtimeout, 0, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("reverse_hosts_v2", "Use reverse_hosts_v2, which includes class and cluster.  (Default: Off)",
                  TUNABLE_BOOLEAN, &gbl_reverse_hosts_v2, EXPERIMENTAL | INTERNAL, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("gbl_class_machs_refresh", "Requery-time for class-machine lookup.  (Default: 300s)", TUNABLE_INTEGER,
@@ -2578,11 +2583,21 @@ REGISTER_TUNABLE("always_request_log_req", "Always request the next log record o
 REGISTER_TUNABLE("nudge_replication_when_idle",
                  "If we haven't seen any replication events in a while, request some (default: 100)", TUNABLE_INTEGER,
                  &gbl_nudge_replication_when_idle, 0, NULL, NULL, NULL, NULL);
+
+REGISTER_TUNABLE("sql_row_delay_msecs", "Add this delay before sending back a row, for every row (default: 0)",
+                 TUNABLE_INTEGER, &gbl_sql_row_delay_msecs, 0, NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("thread_wait_sec", "Wait that many seconds for each thread to exit during a clean exit (default: 5)",
+                 TUNABLE_INTEGER, &gbl_thread_wait_sec, 0, NULL, NULL, NULL, NULL);
+
 REGISTER_TUNABLE("debug_always_reload_schemas_after_recovery",
                  "If set, always reload schema information after recovery. This is used to "
                  "reproduce a deadlock where post-election recovery and a dbinfo2 query "
                  "acquire the schema lock and bdb lock in opposite orders. "
                  "(Default: off)",
                  TUNABLE_BOOLEAN, &gbl_debug_always_reload_schemas_after_recovery, 0, NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("prefer_non_blocking_coherency_check",
+                 "If set, prefer to use `bdb_try_am_i_coherent()` over `bdb_am_i_coherent()` when checking whether we "
+                 "are coherent. (Default: on)",
+                 TUNABLE_BOOLEAN, &gbl_prefer_non_blocking_coherency_check, 0, NULL, NULL, NULL, NULL);
 
 #endif /* _DB_TUNABLES_H */

@@ -235,7 +235,7 @@ int gbl_uses_password;
 int gbl_unauth_tag_access = 0;
 int64_t gbl_num_auth_allowed = 0;
 int64_t gbl_num_auth_denied = 0;
-int gbl_allow_old_authn = 1;
+int gbl_allow_old_authn = 0;
 int gbl_uses_externalauth = 0;
 int gbl_uses_externalauth_connect = 0;
 int gbl_externalauth_warn = 0;
@@ -1782,6 +1782,11 @@ void clean_exit(void)
 
     backend_cleanup(thedb);
     net_cleanup();
+
+    if (gbl_ssl_ctx != NULL) {
+        SSL_CTX_free(gbl_ssl_ctx);
+        OPENSSL_cleanup();
+    }
     cleanup_sqlite_master();
 
     free_dbtables(thedb);
@@ -5646,6 +5651,11 @@ static void handle_resume_sc()
 static void goodbye()
 {
     logmsg(LOGMSG_USER, "goodbye\n");
+#ifdef GENERATE_COVERAGE
+    extern void __gcov_dump(void);
+    __gcov_dump();
+    return;
+#endif
 #ifndef NDEBUG //TODO:wrap the follwing lines before checking in
     if (gbl_perform_full_clean_exit) {
         char cmd[400];

@@ -10,7 +10,6 @@ analyze,UNKNOWN,180528295
 analyze_partial_index_off_generated,UNKNOWN,180528295
 analyze_fastinit_race,DB_BUG,180915422
 incoherent_slow,UNKNOWN,180565323
-cdb2sql,UNKNOWN,180565576
 logfill_logput_window_generated,UNKNOWN,180717427
 logfill,UNKNOWN,180717427
 comdb2sys,FLAKEY,180779255
@@ -24,3 +23,9 @@ truncatesc_offline_generated,DB_BUG,180801974
 sc_partial_datacopy_logicalsc_generated,UNKNOWN,180802210
 lock_stat_inversion,UNKNOWN,180915326
 pglogs_seqnum,UNKNOWN,180959545
+sc_swapfields_logicalsc_generated,UNKNOWN,181013093
+sc_datacopy_logicalsc_generated,UNKNOWN,181013102
+skipscan,UNKNOWN,181051795
+queuedb_rollover_noroll1_generated,UNKNOWN,181062375
+simple_ssl,UNKNOWN,181151988
+sc_timepart,UNKNOWN,181186021

@@ -102,22 +102,23 @@ static inline int is_logput(int type) {
 }
 
 /*
- * __rep_send_message --
+ * __rep_send_message_gen --
  *	This is a wrapper for sending a message.  It takes care of constructing
  * the REP_CONTROL structure and calling the user's specified send function.
  *
- * PUBLIC: int __rep_send_message __P((DB_ENV *, char*,
+ * PUBLIC: int __rep_send_message_gen __P((DB_ENV *, char*,
  * PUBLIC:	 u_int32_t, DB_LSN *, const DBT *, u_int32_t,
- * PUBLIC:	 void *usr_ptr));
+ * PUBLIC:	 u_int32_t, void *usr_ptr));
  */
 int
-__rep_send_message(dbenv, eid, rtype, lsnp, dbtp, flags, usr_ptr)
+__rep_send_message_gen(dbenv, eid, rtype, lsnp, dbtp, flags, gen, usr_ptr)
 	DB_ENV *dbenv;
 	char *eid;
 	u_int32_t rtype;
 	DB_LSN *lsnp;
 	const DBT *dbtp;
 	u_int32_t flags;
+    u_int32_t gen;
 	void *usr_ptr;
 {
 	DB_REP *db_rep;
@@ -158,10 +159,7 @@ __rep_send_message(dbenv, eid, rtype, lsnp, dbtp, flags, usr_ptr)
 	cntrl.flags = flags;
 	cntrl.rep_version = DB_REPVERSION;
 	cntrl.log_version = DB_LOGVERSION;
-	MUTEX_LOCK(dbenv, db_rep->rep_mutexp);
-	cntrl.gen = rep->gen;
-	MUTEX_UNLOCK(dbenv, db_rep->rep_mutexp);
-
+    cntrl.gen = gen;
 
 	memset(&cdbt, 0, sizeof(cdbt));
 	cdbt.data = &cntrl;
@@ -280,6 +278,36 @@ __rep_send_message(dbenv, eid, rtype, lsnp, dbtp, flags, usr_ptr)
 #endif
 	return (ret);
 }
+
+
+/*
+ * __rep_send_message --
+ *	This is a wrapper for sending a message.  It takes care of constructing
+ * the REP_CONTROL structure and calling the user's specified send function.
+ *
+ * PUBLIC: int __rep_send_message __P((DB_ENV *, char*,
+ * PUBLIC:	 u_int32_t, DB_LSN *, const DBT *, u_int32_t,
+ * PUBLIC:	 void *usr_ptr));
+ */
+int
+__rep_send_message(dbenv, eid, rtype, lsnp, dbtp, flags, usr_ptr)
+	DB_ENV *dbenv;
+	char *eid;
+	u_int32_t rtype;
+	DB_LSN *lsnp;
+	const DBT *dbtp;
+	u_int32_t flags;
+	void *usr_ptr;
+{
+	u_int32_t gen;
+	DB_REP *db_rep = dbenv->rep_handle;
+	REP *rep = db_rep->region;
+	MUTEX_LOCK(dbenv, db_rep->rep_mutexp);
+	gen = rep->gen;
+	MUTEX_UNLOCK(dbenv, db_rep->rep_mutexp);
+	return __rep_send_message_gen(dbenv, eid, rtype, lsnp, dbtp, flags, gen, usr_ptr);
+}
+
 
 /*
  * __rep_send_log_more --
@@ -1105,17 +1133,46 @@ __rep_set_last_locked(dbenv, last_locked_lsn)
  *
  *	Get the last "locked" lsn
  *
- * PUBLIC: int __rep_get_last_locked __P((DB_ENV *, DB_LSN *));
+ * PUBLIC: int __rep_get_last_locked __P((DB_ENV *, DB_LSN *, u_int32_t *));
  */
 int
-__rep_get_last_locked(dbenv, last_locked_lsn)
+__rep_get_last_locked(dbenv, last_locked_lsn, genp)
 	DB_ENV *dbenv;
 	DB_LSN *last_locked_lsn;
+    u_int32_t *genp;
 {
-	Pthread_mutex_lock(&dbenv->locked_lsn_lk);
-	*last_locked_lsn = dbenv->last_locked_lsn;
-	Pthread_mutex_unlock(&dbenv->locked_lsn_lk);
-	return 0;
+	int rc = 0;
+	int ismaster = 0;
+	REP *rep;
+	DB_REP *db_rep;
+	DB_LOG *dblp;
+	LOG *lp;
+	db_rep = dbenv->rep_handle;
+	rep = db_rep->region;
+	dblp = dbenv->lg_handle;
+	lp = dblp->reginfo.primary;
+
+	/* Return a bad-rcode until we have sync'd the txn-log with the new master */
+	MUTEX_LOCK(dbenv, db_rep->rep_mutexp);
+   	if (rep->in_recovery || F_ISSET(rep, REP_F_READY | REP_F_RECOVER)) {
+		rc = -1;
+	}
+	if (F_ISSET(rep, REP_F_MASTER)) {
+		ismaster = 1;
+	} else {
+		Pthread_mutex_lock(&dbenv->locked_lsn_lk);
+		*last_locked_lsn = dbenv->last_locked_lsn;
+		Pthread_mutex_unlock(&dbenv->locked_lsn_lk);
+	}
+
+	*genp = rep->gen;
+	MUTEX_UNLOCK(dbenv, db_rep->rep_mutexp);
+	if (ismaster) {
+		R_LOCK(dbenv, &dblp->reginfo);
+		*last_locked_lsn = lp->lsn;
+		R_UNLOCK(dbenv, &dblp->reginfo);
+	}
+	return rc;
 }
 
 /*

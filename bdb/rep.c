@@ -68,6 +68,7 @@ int gbl_prefault_latency = 0;
 int gbl_long_log_truncation_warn_thresh_sec = INT_MAX;
 int gbl_long_log_truncation_abort_thresh_sec = INT_MAX;
 int gbl_debug_drop_nth_rep_message = 0;
+int gbl_broadcast_newmaster = 1;
 extern int gbl_debug_stat4dump_loop;
 
 extern struct thdpool *gbl_udppfault_thdpool;
@@ -88,6 +89,7 @@ void create_master_lease_thread(bdb_state_type *bdb_state);
 
 int gbl_rep_process_warn_time = 10;
 int gbl_rep_process_pstack_time = 0;
+int gbl_prefer_non_blocking_coherency_check = 1;
 
 char *lsn_to_str(char lsn_str[], DB_LSN *lsn);
 void comdb2_dump_blockers(DB_ENV *);
@@ -3737,27 +3739,21 @@ void bdb_exiting(bdb_state_type *bdb_state)
     MEMORY_SYNC;
 }
 
-int gbl_last_locked_seqnum = 1;
-
 void bdb_set_seqnum(void *in_bdb_state)
 {
     bdb_state_type *bdb_state = (bdb_state_type *)in_bdb_state;
     static int lastpr = 0;
-    int now;
+    int now, rc = 0;
     DB_LSN lastlsn;
-    uint32_t mygen;
+    u_int32_t mygen;
 
-    bdb_state->dbenv->get_rep_gen(bdb_state->dbenv, &mygen);
+    rc = bdb_state->dbenv->get_last_locked(bdb_state->dbenv, &lastlsn, &mygen);
 
-    /* Always only use get_last_locked.  Leave the other in until we are sure
-     * that this code works. */
-    if (gbl_last_locked_seqnum &&
-        bdb_state->repinfo->master_host != bdb_state->repinfo->myhost)
-        bdb_state->dbenv->get_last_locked(bdb_state->dbenv, &lastlsn);
-    else
-        __log_txn_lsn(bdb_state->dbenv, &lastlsn, NULL, NULL);
+    if (rc != 0 && gbl_set_seqnum_trace) {
+        logmsg(LOGMSG_USER, "%s line %d not setting seqnum, get_last_locked returned %d\n", __func__, __LINE__, rc);
+    }
 
-    if (lastlsn.file > 0) {
+    if (rc == 0 && lastlsn.file > 0) {
         struct hostinfo *h = retrieve_hostinfo(bdb_state->repinfo->myhost_interned);
         Pthread_mutex_lock(&(bdb_state->seqnum_info->lock));
         h->seqnum.lsn = lastlsn;
@@ -4158,7 +4154,7 @@ static int process_berkdb(bdb_state_type *bdb_state, char *host, DBT *control, D
          */
 
         if (!gbl_early) {
-            rc = do_ack(bdb_state, permlsn, generation);
+            rc = do_ack(bdb_state, permlsn, commit_generation, generation);
         }
 
         break;
@@ -4172,7 +4168,7 @@ static int process_berkdb(bdb_state_type *bdb_state, char *host, DBT *control, D
         if ((!bdb_state->caught_up) || (bdb_state->exiting)) {
             uint32_t gen;
             bdb_state->dbenv->get_rep_gen(bdb_state->dbenv, &gen);
-            rc = do_ack(bdb_state, permlsn, gen);
+            rc = do_ack(bdb_state, permlsn, gen, gen);
         } else {
             /* fprintf(stderr, "got a NOTPERM\n"); */
         }
@@ -4303,29 +4299,40 @@ int bdb_valid_lease(void *in_bdb_state)
 
 int bdb_am_i_coherent(bdb_state_type *bdb_state)
 {
-    int x;
+    if (gbl_prefer_non_blocking_coherency_check)
+        return bdb_try_am_i_coherent(bdb_state);
+
+    int coherent = 0;
 
     if (bdb_state->parent)
         bdb_state = bdb_state->parent;
 
     BDB_READLOCK("bdb_am_i_coherent");
 
-    x = bdb_am_i_coherent_int(bdb_state);
+    coherent = bdb_am_i_coherent_int(bdb_state);
 
     BDB_RELLOCK();
 
-    return x;
+    return coherent;
 }
 
 int bdb_try_am_i_coherent(bdb_state_type *bdb_state)
 {
     int coherent = 0;
-    if (bdb_state->parent) bdb_state = bdb_state->parent;
+
+    if (bdb_state->parent)
+        bdb_state = bdb_state->parent;
+
+    /*
+     * If we cannot get the bdb-lock, that means the lock is desired,
+     * which only happens during election. We are not coherent if the
+     * master is changing.
+     */
     if (BDB_TRYREADLOCK("bdb_am_i_coherent") == 0) {
-        /* if we cannot get bdb-lock, we are not coherent */
         coherent = bdb_am_i_coherent_int(bdb_state);
         BDB_RELLOCK();
     }
+
     return coherent;
 }
 
@@ -4837,6 +4844,10 @@ void berkdb_receive_msg(void *ack_handle, void *usr_ptr, char *from_host,
         }
 
         bdb_state->dbenv->rep_flush(bdb_state->dbenv);
+
+        if (gbl_broadcast_newmaster) {
+            bdb_state->dbenv->rep_newmaster(bdb_state->dbenv);
+        }
 
         logmsg(LOGMSG_INFO, "USER_TYPE_LSNCMP %d %d    %d %d host:%s\n", lsn_cmp.lsn.file,
                 cur_lsn.file, lsn_cmp.lsn.offset, cur_lsn.offset, from_host);

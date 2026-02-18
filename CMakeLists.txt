@@ -86,10 +86,15 @@ if(DEFINED CDB2_DNS_SUFFIX)
   add_definitions(-DCDB2_DNS_SUFFIX=${CDB2_DNS_SUFFIX})
 endif()
 
+if(DEFINED CDB2_BMS_SUFFIX)
+  add_definitions(-DCDB2_BMS_SUFFIX=${CDB2_BMS_SUFFIX})
+endif()
+
 add_definitions(
   -DCOMDB2_ROOT=${COMDB2_ROOT}
   -DCOMDB2_VERSION="2"
   -D_FILE_OFFSET_BITS=64
+  -Dlint
 )
 
 option(DEBUG_TXNLIST_PLHASH "Debug plhash txnlist implementation" OFF)
@@ -203,6 +208,15 @@ elseif(${CMAKE_SYSTEM_NAME} STREQUAL Darwin)
   set(CMAKE_CXX_STANDARD 17)
 endif()
 
+option(GENERATE_COVERAGE "Enable gcov/lcov coverage" OFF)
+function(configure_coverage)
+  message(STATUS "Configuring gcov/lcov coverage flags")
+  add_link_options(--coverage)
+  add_compile_definitions(GENERATE_COVERAGE)
+  # Ensure debug info and disable optimizations for accurate coverage.
+  add_compile_options(-g -O0 --coverage)
+endfunction()
+
 if (${CMAKE_C_COMPILER_ID} STREQUAL GNU OR ${CMAKE_C_COMPILER_ID} STREQUAL Clang OR ${CMAKE_C_COMPILER_ID} STREQUAL AppleClang)
   set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Wall")
   set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Werror")
@@ -214,6 +228,9 @@ if (${CMAKE_C_COMPILER_ID} STREQUAL GNU OR ${CMAKE_C_COMPILER_ID} STREQUAL Clang
   endif()
   set(COMMON_FLAGS "${COMMON_FLAGS} -pthread")
   set(COMMON_FLAGS "${COMMON_FLAGS} -fno-strict-aliasing")
+  if(GENERATE_COVERAGE)
+    configure_coverage()
+  endif()
 elseif(${CMAKE_C_COMPILER_ID} STREQUAL SunPro)
   set(COMMON_FLAGS "${COMMON_FLAGS} -mt=yes")
   set(COMMON_FLAGS "${COMMON_FLAGS} -fma=fused")
