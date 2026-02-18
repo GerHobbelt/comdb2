@@ -1746,9 +1746,18 @@ int process_set_commands(struct sqlclntstate *clnt, CDB2SQLQUERY *sql_query)
                                  sqlstr);
                         rc = ii + 1;
                     } else if (clnt->dbtran.mode != TRANLEVEL_SOSQL) {
-                        snprintf(err, sizeof(err),
-                                 "transaction chunks require SOCKSQL transaction mode");
-                        rc = ii + 1;
+                        int snapshot_by_default =
+                            (clnt->dbtran.mode == TRANLEVEL_MODSNAP && gbl_sql_tranlevel_default == TRANLEVEL_MODSNAP);
+                        if (snapshot_by_default) {
+                            logmsg(LOGMSG_DEBUG, "snapshot is on by default, use socksql instead\n");
+                            clnt->dbtran.mode = TRANLEVEL_SOSQL;
+                            clnt->dbtran.maxchunksize = tmp;
+                            /* in chunked mode, we disable verify retries */
+                            clnt->verifyretry_off = 1;
+                        } else {
+                            snprintf(err, sizeof(err), "transaction chunks require SOCKSQL transaction mode");
+                            rc = ii + 1;
+                        }
                     } else {
                         clnt->dbtran.maxchunksize = tmp;
                         /* in chunked mode, we disable verify retries */
@@ -1772,22 +1781,12 @@ int process_set_commands(struct sqlclntstate *clnt, CDB2SQLQUERY *sql_query)
                         clnt->dbtran.mode = TRANLEVEL_SOSQL;
                     } else if (strncasecmp(sqlstr, "snap", 4) == 0) {
                         sqlstr += 4;
-                        if (gbl_use_modsnap_for_snapshot) {
-                            clnt->dbtran.mode = TRANLEVEL_MODSNAP; 
-                            clnt->verify_retries = 0;
-                            if (clnt->hasql_on == 1) {
-                                newsql_set_high_availability(clnt);
-                                logmsg(LOGMSG_ERROR, "Enabling snapshot (modsnap) isolation "
-                                                     "high availability\n");
-                            }
-                        } else {
-                            clnt->dbtran.mode = TRANLEVEL_SNAPISOL;
-                            clnt->verify_retries = 0;
-                            if (clnt->hasql_on == 1) {
-                                newsql_set_high_availability(clnt);
-                                logmsg(LOGMSG_ERROR, "Enabling snapshot isolation "
-                                                     "high availability\n");
-                            }
+                        clnt->dbtran.mode = gbl_snapshot_impl;
+                        clnt->verify_retries = 0;
+                        if (clnt->hasql_on == 1) {
+                            newsql_set_high_availability(clnt);
+                            logmsg(LOGMSG_ERROR, "Enabling snapshot %s isolation high availability\n",
+                                   gbl_use_modsnap_for_snapshot ? "(modsnap)" : "");
                         }
                     } else if (strncasecmp(sqlstr, "mod", 3) == 0) {
                         sqlstr += 3;
@@ -1802,9 +1801,15 @@ int process_set_commands(struct sqlclntstate *clnt, CDB2SQLQUERY *sql_query)
                     if (clnt->dbtran.mode == TRANLEVEL_INVALID) {
                         rc = ii + 1;
                     } else if (clnt->dbtran.mode != TRANLEVEL_SOSQL && clnt->dbtran.maxchunksize) {
-                        snprintf(err, sizeof(err),
-                                 "transaction chunks require SOCKSQL transaction mode");
-                        rc = ii + 1;
+                        int snapshot_by_default =
+                            (clnt->dbtran.mode == TRANLEVEL_MODSNAP && gbl_sql_tranlevel_default == TRANLEVEL_MODSNAP);
+                        if (snapshot_by_default) {
+                            logmsg(LOGMSG_DEBUG, "snapshot is on by default, use socksql instead\n");
+                            clnt->dbtran.mode = TRANLEVEL_SOSQL;
+                        } else {
+                            snprintf(err, sizeof(err), "transaction chunks require SOCKSQL transaction mode");
+                            rc = ii + 1;
+                        }
                     }
                 }
             } else if (strncasecmp(sqlstr, "timeout", 7) == 0) {
@@ -2335,7 +2340,7 @@ static int do_query_on_master_check(struct sqlclntstate *clnt, CDB2SQLQUERY *sql
         ATOMIC_ADD32(gbl_masterrejects, 1);
         if (allow_master_dbinfo) {
             struct newsql_appdata *appdata = clnt->appdata;
-            appdata->write_dbinfo(clnt);
+            appdata->write_dbinfo(clnt); /* -> newsql_write_dbinfo_evbuffer */
         }
         logmsg(LOGMSG_DEBUG, "Rejecting query on master\n");
         return 1;
@@ -2379,7 +2384,7 @@ int newsql_first_run(struct sqlclntstate *clnt, CDB2SQLQUERY *sql_query)
     }
     clnt->tzname[0] = 0;
     clnt->osql.count_changes = 1;
-    clnt->dbtran.mode = tdef_to_tranlevel(gbl_sql_tranlevel_default);
+    clnt->dbtran.mode = gbl_sql_tranlevel_default;
     newsql_clr_high_availability(clnt);
     return clnt->admin ? 0 : do_query_on_master_check(clnt, sql_query);
 }
@@ -2514,7 +2519,7 @@ void newsql_reset(struct sqlclntstate *clnt)
     clnt->tzname[0] = 0;
     clnt->osql.count_changes = 1;
     clnt->heartbeat = 1;
-    clnt->dbtran.mode = tdef_to_tranlevel(gbl_sql_tranlevel_default);
+    clnt->dbtran.mode = gbl_sql_tranlevel_default;
 }
 
 void free_newsql_appdata(struct sqlclntstate *clnt)

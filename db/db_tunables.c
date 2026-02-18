@@ -30,6 +30,7 @@
 #include "portmuxapi.h"
 #include "config.h"
 #include "net.h"
+#include "sql.h"
 #include "sql_stmt_cache.h"
 #include "sc_rename_table.h"
 #include <disttxn.h>
@@ -228,11 +229,19 @@ extern int gbl_debug_partial_write;
 extern int gbl_debug_sleep_on_verify;
 extern int gbl_max_clientstats_cache;
 extern int gbl_decoupled_logputs;
+extern int gbl_sql_logfill;
+extern int gbl_debug_sql_logfill;
+extern int gbl_sql_logfill_stats;
+extern int gbl_sql_logfill_dedicated_apply_thread;
+extern int gbl_sql_logfill_lookahead_records;
+extern int gbl_sql_logfill_next_timeout;
 extern int gbl_dedup_rep_all_reqs;
 extern int gbl_apply_queue_memory;
 extern int gbl_inmem_repdb;
 extern int gbl_inmem_repdb_maxlog;
 extern int gbl_inmem_repdb_memory;
+extern int gbl_inmem_repdb_most_recent;
+extern int gbl_periodic_rep_report;
 extern int gbl_max_apply_dequeue;
 extern int gbl_catchup_window_trace;
 extern int gbl_early_ack_trace;
@@ -608,6 +617,9 @@ int64_t gbl_test_tunable_int64_signed_limit = INT64_MAX;
 
 int gbl_always_request_log_req = 0;
 int gbl_nudge_replication_when_idle = 100;
+
+extern int gbl_new_connection_grace_ms;
+extern int gbl_accept_headroom;
 
 int parse_int64(const char *value, int64_t *num);
 
@@ -1144,13 +1156,7 @@ int get_commit_lsn_map_switch_value()
 /* Return the value for sql_tranlevel_default. */
 static void *sql_tranlevel_default_value(void *context)
 {
-    switch (gbl_sql_tranlevel_default) {
-    case SQL_TDEF_SOCK: return "BLOCKSOCK";
-    case SQL_TDEF_RECOM: return "RECOM";
-    case SQL_TDEF_SNAPISOL: return "SNAPSHOT ISOLATION";
-    case SQL_TDEF_SERIAL: return "SERIAL";
-    default: return "invalid";
-    }
+    return tranlevel_tostr(gbl_sql_tranlevel_default);
 }
 
 static int sql_tranlevel_default_update(void *context, void *value)
@@ -1173,20 +1179,19 @@ static int sql_tranlevel_default_update(void *context, void *value)
                tokcmp(tok, ltok, "prefer_blocksock") == 0) {
         return 0; /* nop */
     } else if (tokcmp(tok, ltok, "blocksock") == 0) {
-        gbl_sql_tranlevel_default = SQL_TDEF_SOCK;
+        gbl_sql_tranlevel_default = TRANLEVEL_SOSQL;
     } else if (tokcmp(tok, ltok, "recom") == 0) {
-        gbl_sql_tranlevel_default = SQL_TDEF_RECOM;
+        gbl_sql_tranlevel_default = TRANLEVEL_RECOM;
     } else if (tokcmp(tok, ltok, "snapshot") == 0) {
-        gbl_sql_tranlevel_default = SQL_TDEF_SNAPISOL;
+        gbl_sql_tranlevel_default = gbl_snapshot_impl;
     } else if (tokcmp(tok, ltok, "serial") == 0) {
-        gbl_sql_tranlevel_default = SQL_TDEF_SERIAL;
+        gbl_sql_tranlevel_default = TRANLEVEL_SERIAL;
     } else {
         logmsg(LOGMSG_ERROR, "bad transaction level:%s\n", tok);
         return 1;
     }
     gbl_sql_tranlevel_preserved = gbl_sql_tranlevel_default;
-    logmsg(LOGMSG_USER, "default transaction level:%s\n",
-           (char *)sql_tranlevel_default_value(NULL));
+    logmsg(LOGMSG_USER, "default transaction level:%s\n", tranlevel_tostr(gbl_sql_tranlevel_default));
     return 0;
 }
 
@@ -1915,8 +1920,6 @@ comdb2_tunable_err handle_runtime_tunable(const char *name, const char *value)
 
     return ret;
 }
-
-#define MIN(x, y) ((x) < (y) ? (x) : (y))
 
 /*
   Update the tunable read from lrl file or updated at runtime via

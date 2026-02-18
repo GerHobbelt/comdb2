@@ -38,21 +38,7 @@
 #include "db_access.h"
 #include "sqliteInt.h"
 #include "ast.h"
-
-/* Modern transaction modes, more or less */
-enum transaction_level {
-    TRANLEVEL_INVALID = -1,
-    TRANLEVEL_SOSQL = 9,
-    /* SQL MODE, so-called read-commited:
-       - server-side parsing
-       - transaction-internal updates are visible only inside transaction thread
-       - external (commited) updates are visible inside transaction thread
-    */
-    TRANLEVEL_RECOM = 10,
-    TRANLEVEL_SERIAL = 11,
-    TRANLEVEL_SNAPISOL = 12,
-    TRANLEVEL_MODSNAP = 13
-};
+#include "fingerprint.h"
 
 /* I'm now splitting handle_fastsql_requests into two functions.  The
  * outer function will maintain state (such as temporary buffers etc) while
@@ -61,8 +47,6 @@ enum transaction_level {
  * query part) and the running of the query into different threads.  This way
  * we can have a small pool of sql threads with big stacks, and a large pool
  * of appsock threads with small stacks. */
-
-#define FINGERPRINTSZ 16
 
 #define CHECK_NEXT_QUERIES 20
 
@@ -406,6 +390,16 @@ enum {
 #define XRESPONSE(x) x,
 enum WriteResponsesEnum { RESPONSE_TYPES };
 #undef XRESPONSE
+
+inline static char *xresponse_type_str(int c)
+{
+#define XRESPONSE(x)                                                                                                   \
+    if (c == x)                                                                                                        \
+        return #x;
+    RESPONSE_TYPES
+#undef XRESPONSE
+    return "???";
+}
 
 /* read response */
 enum {
@@ -1090,6 +1084,8 @@ struct sqlclntstate {
 
     // this is not an SQL request, distpatch it elsewhere
     int is_tagged;
+
+    unsigned blocking_tranlog : 1;
 };
 typedef struct sqlclntstate sqlclntstate;
 
@@ -1698,7 +1694,6 @@ void curtran_assert_nolocks(void);
 
 void curtran_puttran(tran_type *tran);
 int sbuf_is_local(SBUF2 *);
-int tdef_to_tranlevel(int tdef);
 int fdb_access_control_create(struct sqlclntstate *, char *str);
 int disable_server_sql_timeouts(void);
 int osql_clean_sqlclntstate(struct sqlclntstate *);

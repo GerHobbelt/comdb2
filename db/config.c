@@ -448,6 +448,8 @@ static char *legacy_options[] = {
     "setattr NET_SEND_GBLCONTEXT 1",
     /* Sqlite sorter uses 2 mmap'd files. This sets the total mmap size per sorter to 32MiB */
     "sqlsortermaxmmapsize 16777216",
+    /* 16MiB sorter in-memory array size before spilling to disk. */
+    "sqlsortermem 16777216",
     "unnatural_types 1",
     "wal_osync 1",
     "usenames",
@@ -1259,6 +1261,9 @@ static int read_lrl_option(struct dbenv *dbenv, char *line,
     } else if (tokcmp(tok, ltok, "enable_snapshot_isolation") == 0) {
         gbl_snapisol = 1;
         gbl_use_modsnap_for_snapshot = 1;
+        if (gbl_sql_tranlevel_default == gbl_snapshot_impl)
+            gbl_sql_tranlevel_default = TRANLEVEL_MODSNAP;
+        gbl_snapshot_impl = TRANLEVEL_MODSNAP;
         gbl_modsnap_asof = 1;
     } else if (tokcmp(tok, ltok, "enable_serial_isolation") == 0) {
         bdb_attr_set(dbenv->bdb_attr, BDB_ATTR_SNAPISOL, 1);

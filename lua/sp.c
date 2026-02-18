@@ -89,7 +89,7 @@ extern int gbl_lua_prepare_max_retries;
 extern int gbl_lua_prepare_retry_sleep;
 extern int gbl_sql_tranlevel_default;
 
-extern char *tranlevel_toclntstr(int lvl);
+extern char *tranlevel_tostr(int lvl);
 
 pthread_t gbl_break_lua;
 int gbl_break_all_lua = 0;
@@ -2262,7 +2262,7 @@ static int dbstmt_bind_int(Lua lua, dbstmt_t *dbstmt)
     return stmt_bind(lua, dbstmt->stmt);
 }
 
-static int lua_prepare_sql_int(SP sp, const char *sql, sqlite3_stmt **stmt,
+static int lua_prepare_sql_int(SP sp, const char *sql, sqlite3_stmt **pstmt,
                                struct sql_state *rec, int flags)
 {
     Lua L = sp->lua;
@@ -2271,6 +2271,7 @@ static int lua_prepare_sql_int(SP sp, const char *sql, sqlite3_stmt **stmt,
     struct errstat err;
     struct sql_state rec_lcl = {0};
     struct sql_state *rec_ptr = rec ? rec : &rec_lcl;
+    sqlite3_stmt *stmt;
     rec_ptr->sql = sql;
 
     /* Reset logger. This clears table names (see reqlog_add_table) and
@@ -2297,8 +2298,10 @@ retry:
     }
     if (sp->rc == SQLITE_PERM) sp->rc = SQLITE_SCHEMA; /* R7 compat */
     if (sp->rc == 0) {
-        *stmt = rec_ptr->stmt;
-        rec_ptr->sql = sqlite3_sql(*stmt);
+        stmt = rec_ptr->stmt;
+        rec_ptr->sql = sqlite3_sql(stmt);
+        ((Vdbe*)stmt)->luaStartTime = -1;
+        *pstmt = stmt;
     } else if (sp->rc == SQLITE_SCHEMA) {
         return luaL_error(L, sqlite3ErrStr(sp->rc));
     } else {
@@ -2346,7 +2349,7 @@ static void lua_end_step(struct sqlclntstate *clnt, SP sp,
         return;
     }
 
-    if (sp != NULL) {
+    if (sp != NULL && pVdbe->luaStartTime >= 0) {
         const char *zNormSql = sqlite3_normalized_sql(pStmt);
         logger = sp->thd->logger;
 
@@ -4791,7 +4794,7 @@ static int register_queue_with_berkdb_and_master(Lua L, const char *type)
         return luaL_error(L, "attempt to run consumer in child thread");
     }
     if (clnt->dbtran.mode != TRANLEVEL_SOSQL) {
-        return luaL_error(L, "%s is only supported under %s transaction mode", type, tranlevel_toclntstr(TRANLEVEL_SOSQL));
+        return luaL_error(L, "%s is only supported under %s transaction mode", type, tranlevel_tostr(TRANLEVEL_SOSQL));
     }
 
     dbconsumer_t *consumer;
@@ -7216,7 +7219,7 @@ static int exec_procedure_int(struct sqlthdstate *thd,
         (*err) = strdup("Cannot execute consumer on physical-replicant");
     }
     else {
-        const int clnt_mode_is_snapshot_by_default = clnt->dbtran.mode == TRANLEVEL_MODSNAP && gbl_sql_tranlevel_default == SQL_TDEF_SNAPISOL;
+        const int clnt_mode_is_snapshot_by_default = clnt->dbtran.mode == TRANLEVEL_MODSNAP && gbl_sql_tranlevel_default == TRANLEVEL_MODSNAP;
         const int convert_modsnap_to_sosql = clnt_mode_is_snapshot_by_default && sp->can_consume && !clnt->in_client_trans;
         if (convert_modsnap_to_sosql) {
             clnt->dbtran.mode = TRANLEVEL_SOSQL;
