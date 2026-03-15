@@ -80,6 +80,7 @@ void berk_memp_sync_alarm_ms(int);
 #include "sql.h"
 #include "logmsg.h"
 #include "reqlog.h"
+#include "reqlog_int.h"
 
 #include "comdb2_trn_intrl.h"
 #include "history.h"
@@ -228,7 +229,6 @@ int gbl_return_long_column_names = 1;
 int gbl_maxreclen;
 int gbl_penaltyincpercent = 20;
 int gbl_maxwthreadpenalty;
-int gbl_spstrictassignments = 0;
 int gbl_lock_conflict_trace = 0;
 int gbl_move_deadlk_max_attempt = 500;
 
@@ -238,7 +238,6 @@ int64_t gbl_num_auth_allowed = 0;
 int64_t gbl_num_auth_denied = 0;
 int gbl_allow_old_authn = 0;
 int gbl_uses_externalauth = 0;
-int gbl_vtab_externalauth = 1;
 int gbl_uses_simpleauth = 0;
 int gbl_uses_externalauth_connect = 0;
 int gbl_externalauth_warn = 0;
@@ -1800,6 +1799,7 @@ void clean_exit(void)
 
     backend_cleanup(thedb);
     net_cleanup();
+    cleanup_clientstats();
 
     if (gbl_ssl_ctx != NULL) {
         SSL_CTX_free(gbl_ssl_ctx);

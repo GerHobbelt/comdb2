@@ -100,7 +100,6 @@ extern int gbl_debug_sleep_on_set_read_only;
 extern int gbl_debug_wait_on_verify_off;
 extern int gbl_debug_disttxn_trace;
 extern int gbl_sparse_lockerid_map;
-extern int gbl_spstrictassignments;
 extern int gbl_early;
 extern int gbl_exit_alarm_sec;
 extern int gbl_fdb_default_ver;
@@ -515,6 +514,8 @@ extern int gbl_physrep_fanout;
 extern int gbl_physrep_hung_replicant_check_freq_sec;
 extern int gbl_physrep_hung_replicant_threshold;
 extern int gbl_physrep_revconn_check_interval;
+extern int gbl_physrep_fake_revconn_populate_error;
+extern int gbl_physrep_fake_revconn_populate_error_once;
 extern int gbl_debug_fake_rte_failure;
 extern int gbl_physrep_update_registry_interval;
 extern int gbl_physrep_i_am_metadb;
@@ -626,6 +627,7 @@ extern int gbl_new_connection_grace_ms;
 extern int gbl_accept_headroom;
 extern int gbl_db_track_open;
 extern int gbl_clear_ufid_on_db_close;
+extern int gbl_get_peer_fqdn;
 
 int parse_int64(const char *value, int64_t *num);
 

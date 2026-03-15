@@ -325,6 +325,7 @@ static int refresh_gbl_events_on_hndl(cdb2_hndl_tp *);
 static int cdb2_get_dbhosts(cdb2_hndl_tp *);
 static void hndl_set_comdb2buf(cdb2_hndl_tp *, COMDB2BUF *, int idx);
 static int send_reset(COMDB2BUF *sb, int localcache);
+static void free_raw_response(cdb2_hndl_tp *hndl);
 
 static int check_hb_on_blocked_write = 0; // temporary switch - this will be default behavior
 static int check_hb_on_blocked_write_set_from_env = 0;
@@ -1484,7 +1485,7 @@ void cdb2_set_sockpool(const char *sp_path)
     SOCKPOOL_OTHER_NAME = strdup(sp_path);
 }
 
-static int is_valid_int(const char *str)
+int cdb2_is_valid_int(const char *str)
 {
     while (*str) {
         if (!isdigit(*str))
@@ -1582,7 +1583,7 @@ static void parse_dbhosts_from_env(int *dbnum, int *num_hosts, char hosts[][CDB2
         if (tok == NULL) {
             return;
         }
-        if (is_valid_int(tok)) {
+        if (cdb2_is_valid_int(tok)) {
             *dbnum = atoi(tok);
             tok = strtok_r(NULL, " :,", &last);
         }
@@ -1730,7 +1731,21 @@ static void read_comdb2db_environment_cfg(cdb2_hndl_tp *hndl, const char *comdb2
     pthread_mutex_unlock(&cdb2_sockpool_mutex);
 }
 
-static void only_read_config(cdb2_hndl_tp *, int *); /* FORWARD */
+struct db_info {
+    char name[DBNAME_LEN];
+    char hosts[MAX_NODES][CDB2HOSTNAME_LEN];
+    int ports[MAX_NODES];
+    int n_hosts;
+    int found;
+    int num;
+};
+
+struct cluster_info {
+    struct db_info metadb;
+    struct db_info db;
+};
+
+static void only_read_config(cdb2_hndl_tp *, struct cluster_info *, int *); /* FORWARD */
 
 static int cdb2_max_room_num = 0;
 static int cdb2_has_room_distance = 0;
@@ -1758,7 +1773,7 @@ static void read_comdb2db_cfg(cdb2_hndl_tp *hndl, COMDB2BUF *s, const char *comd
         }
         if (comdb2db_name && strcasecmp(comdb2db_name, tok) == 0) {
             tok = strtok_r(NULL, " :,", &last);
-            if (tok && is_valid_int(tok)) {
+            if (tok && cdb2_is_valid_int(tok)) {
                 *comdb2db_num = atoi(tok);
                 tok = strtok_r(NULL, " :,", &last);
             }
@@ -1778,7 +1793,7 @@ static void read_comdb2db_cfg(cdb2_hndl_tp *hndl, COMDB2BUF *s, const char *comd
                     CDB2DBCONFIG_ADDL_PATH[sizeof(CDB2DBCONFIG_ADDL_PATH) - 1] = '\0';
                 }
             } else { /* host list */
-                if (tok && is_valid_int(tok)) {
+                if (tok && cdb2_is_valid_int(tok)) {
                     *dbnum = atoi(tok);
                     tok = strtok_r(NULL, " :,", &last);
                 }
@@ -1854,7 +1869,7 @@ static void read_comdb2db_cfg(cdb2_hndl_tp *hndl, COMDB2BUF *s, const char *comd
                 for (ii = 0; ii <= current_size; ii++)
                     cdb2_room_distance[ii] = INT_MAX;
                 while (tok != NULL) {
-                    if (!is_valid_int(tok))
+                    if (!cdb2_is_valid_int(tok))
                         break;
                     ii = atoi(tok);
                     if (ii == 0) {
@@ -1870,7 +1885,7 @@ static void read_comdb2db_cfg(cdb2_hndl_tp *hndl, COMDB2BUF *s, const char *comd
                     }
                     tok = strtok_r(NULL, " ,", &last);
 
-                    if (tok && is_valid_int(tok))
+                    if (tok && cdb2_is_valid_int(tok))
                         distance = atoi(tok);
                     else
                         continue;
@@ -1897,7 +1912,7 @@ static void read_comdb2db_cfg(cdb2_hndl_tp *hndl, COMDB2BUF *s, const char *comd
                     cdb2_alarm_unread_socket_data = value_on_off(tok, &err);
             } else if (!cdb2_max_discard_records_set_from_env && (strcasecmp("max_discard_records", tok) == 0)) {
                 tok = strtok_r(NULL, " =:,", &last);
-                if (tok && is_valid_int(tok))
+                if (tok && cdb2_is_valid_int(tok))
                     cdb2_max_discard_records = atoi(tok);
             } else if (!cdb2_flat_col_vals_set_from_env && strcasecmp("flat_col_vals", tok) == 0) {
                 if ((tok = strtok_r(NULL, " =:,", &last)) != NULL)
@@ -2786,6 +2801,11 @@ static int local_connection_cache_get_fd(const cdb2_hndl_tp *hndl, const char *t
     return fd;
 }
 
+#ifndef CDB2API_SERVER
+static
+#endif
+    void
+    cdb2_socket_pool_donate_ext(const cdb2_hndl_tp *hndl, const char *typestr, int fd, int ttl, int dbnum);
 static COMDB2BUF *local_connection_cache_get_sbuf(const cdb2_hndl_tp *hndl, const char *typestr)
 {
     COMDB2BUF *sb = NULL;
@@ -3242,7 +3262,11 @@ static COMDB2BUF *cdb2_socket_pool_get(cdb2_hndl_tp *hndl, const char *typestr, 
     return ((fd > 0) ? cdb2buf_open(fd, 0) : NULL);
 }
 
-void cdb2_socket_pool_donate_ext(const cdb2_hndl_tp *hndl, const char *typestr, int fd, int ttl, int dbnum)
+#ifndef CDB2API_SERVER
+static
+#endif
+    void
+    cdb2_socket_pool_donate_ext(const cdb2_hndl_tp *hndl, const char *typestr, int fd, int ttl, int dbnum)
 {
     LOG_CALL("%s(%s,%d): fd=%d\n", __func__, typestr, dbnum, fd);
 #ifdef CDB2API_TEST
@@ -4614,6 +4638,10 @@ static int cdb2_send_query(cdb2_hndl_tp *hndl, cdb2_hndl_tp *event_hndl, COMDB2B
 #if _LINUX_SOURCE
     sqlquery.little_endian = 1;
 #endif
+    if (hndl && hndl->is_tagged) {
+        sqlquery.has_is_tagged = 1;
+        sqlquery.is_tagged = 1;
+    }
 
     sqlquery.n_bindvars = n_bindvars;
     sqlquery.bindvars = bindvars;
@@ -5191,7 +5219,9 @@ int cdb2_close(cdb2_hndl_tp *hndl)
         newsql_disconnect(hndl, hndl->sb, __LINE__);
 
     if (hndl->firstresponse) {
-        cdb2__sqlresponse__free_unpacked(hndl->firstresponse, NULL);
+        free_raw_response(hndl);
+        if (hndl->firstresponse)
+            cdb2__sqlresponse__free_unpacked(hndl->firstresponse, NULL);
         hndl->firstresponse = NULL;
         free((void *)hndl->first_buf);
         hndl->first_buf = NULL;
@@ -6002,6 +6032,17 @@ static void attach_to_handle(cdb2_hndl_tp *child, cdb2_hndl_tp *parent)
     if (child->c_sslmode >= SSL_REQUIRE && (child->num_hosts == 0 && child->got_dbinfo == 0)) {
         child->got_dbinfo = 1;
         cdb2_get_dbhosts(child);
+    }
+}
+
+static void free_raw_response(cdb2_hndl_tp *hndl)
+{
+    // Tagged requests receive a RESPONSE_HEADER__SQL_RESPONSE_RAW response that
+    // contains both the "header" and the row data.  So the first response is
+    // also the last response and we only need to free one.
+    if (hndl->is_tagged && hndl->firstresponse && hndl->firstresponse == hndl->lastresponse) {
+        cdb2__sqlresponse__free_unpacked(hndl->firstresponse, NULL);
+        hndl->firstresponse = hndl->lastresponse = NULL;
     }
 }
 
@@ -6887,13 +6928,14 @@ void cdb2_set_debug_trace(cdb2_hndl_tp *hndl)
 {
     hndl->debug_trace = 1;
 }
-#endif
 
-#ifdef CDB2API_TEST
 void cdb2_unset_debug_trace(cdb2_hndl_tp *hndl)
 {
     hndl->debug_trace = 0;
 }
+#endif
+
+#ifdef CDB2API_TEST
 
 void cdb2_dump_ports(cdb2_hndl_tp *hndl, FILE *out)
 {
@@ -7944,9 +7986,14 @@ after_callback:
     return rc;
 }
 
-static inline void only_read_config(cdb2_hndl_tp *hndl, int *default_err)
+static inline void only_read_config(cdb2_hndl_tp *hndl, struct cluster_info *c, int *default_err)
 {
-    read_available_comdb2db_configs(NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
+    char *dbname = hndl->dbname;
+    strcpy(c->db.name, dbname);
+    strcpy(c->metadb.name, COMDB2DB);
+
+    read_available_comdb2db_configs(hndl, c->metadb.hosts, c->metadb.name, &c->metadb.n_hosts, &c->metadb.num,
+                                    c->db.name, c->db.hosts, &c->db.n_hosts, &c->db.num, NULL, NULL);
     if (default_err && strcasecmp(hndl->type, "default") == 0) {
         if (cdb2_default_cluster[0] != '\0') {
             strncpy(hndl->type, cdb2_default_cluster, sizeof(hndl->type) - 1);
@@ -8195,15 +8242,6 @@ const char *cdb2_dbname(cdb2_hndl_tp *hndl)
     return NULL;
 }
 
-struct db_info {
-    char name[DBNAME_LEN];
-    char hosts[MAX_NODES][CDB2HOSTNAME_LEN];
-    int ports[MAX_NODES];
-    int n_hosts;
-    int found;
-    int num;
-};
-
 static void hndl_set_comdb2buf(cdb2_hndl_tp *hndl, COMDB2BUF *sb, int idx)
 {
     cdb2buf_settimeout(sb, hndl->socket_timeout, hndl->socket_timeout);
@@ -8267,12 +8305,17 @@ static void after_discovery(cdb2_hndl_tp *hndl)
     }
 }
 
-static int get_connection_int(cdb2_hndl_tp *hndl, int *err)
+static int get_connection_int(cdb2_hndl_tp *hndl, struct cluster_info *c, int *err)
 {
-    only_read_config(hndl, err);
+    only_read_config(hndl, c, err);
     if (get_dbinfo || *err)
         return -1;
     before_discovery(hndl);
+    if (strcmp(hndl->type, "configured") == 0 && hndl->num_hosts > 0) {
+        // Special setting of "configured" means the proxy generated a list of hosts in its config and we should
+        // use that.  Don't try discovery or sockpool - use what's in the proxy config.
+        return 0;
+    }
     COMDB2BUF *sb = sockpool_get(hndl);
     after_discovery(hndl);
     if (sb == NULL)
@@ -8309,9 +8352,13 @@ static int get_connection(cdb2_hndl_tp *hndl, int *err)
     } else if (get_dbinfo || sockpool_enabled == -1 || cdb2cfg_override) {
         return -1;
     }
+    struct cluster_info *c = calloc(1, sizeof(struct cluster_info));
+    if (!c)
+        return -1;
     LOG_CALL("%s: calling get_connection_int\n", __func__);
-    int rc = get_connection_int(hndl, err);
+    int rc = get_connection_int(hndl, c, err);
     LOG_CALL("%s: get_connection_int returned rc %d\n", __func__, rc);
+    free(c);
     return rc;
 }
 
@@ -8368,7 +8415,9 @@ static int configure_from_literal(cdb2_hndl_tp *hndl, const char *type)
     assert(type_copy[0] == '@');
     char *s = type_copy + 1; // advance past the '@'
 
-    only_read_config(hndl, NULL); // don't care about default here
+    struct cluster_info *c = calloc(1, sizeof(struct cluster_info));
+    only_read_config(hndl, c, NULL); // don't care about default here
+    free(c);
 
     char *machine;
     machine = strtok_r(s, ",", &eomachine);
@@ -8827,6 +8876,8 @@ int cdb2_open(cdb2_hndl_tp **handle, const char *dbname, const char *type,
     hndl->connected_host = -1;
     hndl->send_stack = 0;
     hndl->read_intrans_results = 1;
+    hndl->is_admin = (flags & CDB2_ADMIN);
+    hndl->is_tagged = (flags & CDB2_SET_TAGGED);
 
     /* We don't do dbinfo if DIRECT_CPU. So we'd default peer SSL mode to
        ALLOW. We will find it out later when we send SSL negotitaion packet
@@ -8835,8 +8886,6 @@ int cdb2_open(cdb2_hndl_tp **handle, const char *dbname, const char *type,
 
     hndl->max_retries = MAX_RETRIES;
     hndl->min_retries = MIN_RETRIES;
-
-    hndl->is_admin = (flags & CDB2_ADMIN);
 
     if (cdb2_use_env_vars) {
         hndl->db_default_type_override_env = 0;
@@ -8898,7 +8947,9 @@ int cdb2_open(cdb2_hndl_tp **handle, const char *dbname, const char *type,
 
     if ((hndl->flags & CDB2_DIRECT_CPU) || (hndl->flags & CDB2_ADMIN)) {
         /* Get defaults from comdb2db.cfg */
-        only_read_config(hndl, &rc);
+        struct cluster_info *c = calloc(1, sizeof(struct cluster_info));
+        only_read_config(hndl, c, &rc);
+        free(c);
         if (rc)
             goto out;
         hndl->got_dbinfo = 1;

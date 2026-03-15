@@ -455,12 +455,11 @@ static char *legacy_options[] = {
     "usenames",
     "setattr max_sql_idle_time 864000",
     "retrieve_gen_from_ckp 0",
-    "recovery_ckp 0",
     "sc_current_version 3",
     "disable_sql_table_replacement 1",
-    "endianize_locklist 0",
     "track_db_open 0",
-    "clear_ufid_on_db_close 0"
+    "clear_ufid_on_db_close 0",
+    "get_peer_fqdn 0"
 };
 // clang-format on
 

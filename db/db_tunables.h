@@ -501,9 +501,6 @@ REGISTER_TUNABLE("enable_sparse_lockerid_map",
                  "If set, allocates a sparse map of lockers for deadlock "
                  "resolution. (Default: on)",
                  TUNABLE_BOOLEAN, &gbl_sparse_lockerid_map, READONLY | NOARG, NULL, NULL, NULL, NULL);
-REGISTER_TUNABLE("enable_sp_strict_assignments", NULL, TUNABLE_INTEGER,
-                 &gbl_spstrictassignments, READONLY | NOARG, NULL, NULL, NULL,
-                 NULL);
 REGISTER_TUNABLE(
     "enable_sq_flattening_optimization",
     "Enable subquery flattening optimization for OUTER JOINS (Default: off)",
@@ -1842,6 +1839,13 @@ REGISTER_TUNABLE("physrep_update_registry_interval", "Physrep update-registry in
                  &gbl_physrep_update_registry_interval, 0, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("physrep_revconn_check_interval", "Physrep recheck revconn interval.  (Default: 60)", TUNABLE_INTEGER,
                  &gbl_physrep_revconn_check_interval, 0, NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("physrep_fake_revconn_populate_error",
+                 "Fake physrep error when populating revcon list.  (Default: off)", TUNABLE_BOOLEAN,
+                 &gbl_physrep_fake_revconn_populate_error, EXPERIMENTAL | INTERNAL, NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("physrep_fake_revconn_populate_error_once",
+                 "Fake physrep error on first attempt only, allowing retry to succeed.  (Default: off)",
+                 TUNABLE_BOOLEAN, &gbl_physrep_fake_revconn_populate_error_once, EXPERIMENTAL | INTERNAL, NULL, NULL,
+                 NULL, NULL);
 REGISTER_TUNABLE("debug_fake_rte_failure", "Fake rte failures in connect-remote-db.  (Default: off)", TUNABLE_BOOLEAN,
                  &gbl_debug_fake_rte_failure, EXPERIMENTAL | INTERNAL, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("physrep_i_am_metadb", "I am physical replication metadb (Default: off)",
@@ -2383,9 +2387,6 @@ REGISTER_TUNABLE("allow_old_authn", "Reuse old successful authentication for the
 REGISTER_TUNABLE("externalauth", NULL, TUNABLE_BOOLEAN, &gbl_uses_externalauth, NOARG | READEARLY,
                  NULL, NULL, NULL, NULL);
 
-REGISTER_TUNABLE("vtab_externalauth", "Use IAM for vtab access control (Default: on)", TUNABLE_BOOLEAN,
-                 &gbl_vtab_externalauth, 0, NULL, NULL, NULL, NULL);
-
 REGISTER_TUNABLE("externalauth_connect", "Check for externalauth only once on connect", TUNABLE_BOOLEAN,
                  &gbl_uses_externalauth_connect, NOARG | READEARLY, NULL, NULL, NULL, NULL);
 
@@ -2614,4 +2615,6 @@ REGISTER_TUNABLE("track_db_open", "Track berkdb open DB handles", TUNABLE_INTEGE
                  NULL, NULL, NULL);
 REGISTER_TUNABLE("clear_ufid_on_db_close", "Clear ufid hash on db->close", TUNABLE_INTEGER, &gbl_clear_ufid_on_db_close,
                  INTERNAL, NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("get_peer_fqdn", "When set, use peer's FQDN", TUNABLE_BOOLEAN, &gbl_get_peer_fqdn, INTERNAL, NULL,
+                 NULL, NULL, NULL);
 #endif /* _DB_TUNABLES_H */

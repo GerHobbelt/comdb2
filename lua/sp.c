@@ -543,13 +543,13 @@ static int dbtype_to_client_type(lua_dbtypes_t *t)
 
 static int lua_to_client_type(Lua lua, int idx)
 {
-    if (lua_isnumber(lua, idx)) {
+    if (lua_type(lua, idx) == LUA_TUSERDATA) {
+        lua_dbtypes_t *t = lua_touserdata(lua, idx);
+        return dbtype_to_client_type(t);
+    } else if (lua_isnumber(lua, idx)) {
         return SQLITE_FLOAT;
     } else if (lua_isstring(lua, idx)) {
         return SQLITE_TEXT;
-    } else if (lua_type(lua, idx) == LUA_TUSERDATA) {
-        lua_dbtypes_t *t = lua_touserdata(lua, idx);
-        return dbtype_to_client_type(t);
     } else {
         return -1;
     }
@@ -2371,7 +2371,7 @@ static void lua_end_step(struct sqlclntstate *clnt, SP sp,
             put_ref(&sql_ref);
             if (clnt->rawnodestats) {
                 add_fingerprint_to_rawstats(clnt->rawnodestats, fingerprint, cost, pVdbe->luaRows, timeMs);
-                update_api_history(clnt->rawnodestats->api_history, clnt->api_driver_name, clnt->api_driver_version);
+                update_api_history(clnt);
             }
 
             clnt->spcost.cost += cost;
@@ -4579,20 +4579,6 @@ static int db_setnull(Lua lua)
     return 0;
 }
 
-static int db_settyped(Lua lua)
-{
-    if (lua_type(lua, -1) != LUA_TUSERDATA) {
-        return luaL_error(lua, "bad argument to 'settyped'");
-    }
-
-    lua_dbtypes_t *t = (lua_dbtypes_t *)lua_topointer(lua, -1);
-    assert(t->magic == DBTYPES_MAGIC);
-    assert(t->dbtype > DBTYPES_MINTYPE);
-    assert(t->dbtype < DBTYPES_MAXTYPE);
-    t->is_typed = 1;
-    return 0;
-}
-
 static int db_setmaxinstructions(Lua L)
 {
     luaL_checkudata(L, 1, dbtypes.db);
@@ -5044,7 +5030,6 @@ static const luaL_Reg db_funcs[] = {
     {"setmaxinstructions", db_setmaxinstructions},
     {"setnull", db_setnull},
     {"settimezone", db_settimezone},
-    {"settyped", db_settyped},
     {"sp", db_sp},
     {"sqlerror", db_error}, // every error isn't from SQL -- deprecate
     {"table", db_table},
@@ -7261,7 +7246,7 @@ static int exec_procedure_int(struct sqlthdstate *thd,
     // Use () to differentiate between tablename and spname
     snprintf(spfunc, sizeof(spfunc), "%s()", spname);
 
-    if (gbl_uses_externalauth && access_control_check_sql_read(NULL, sqlthd, spfunc)) {
+    if (access_control_check_sql_read(NULL, sqlthd, spfunc)) {
         (*err) = strdup("Read access denied for the stored procedure");
         return SQLITE_ACCESS;
     }
