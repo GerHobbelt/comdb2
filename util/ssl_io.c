@@ -26,6 +26,87 @@
 #include <hostname_support.h>
 #include <ssl_glue.h>
 
+#ifdef CDB2API_TEST
+#include "cdb2api_ssl_test.h"
+#endif
+
+static int is_certificate_error(unsigned long err)
+{
+    int sslerrreason = ERR_GET_REASON(err);
+    switch (sslerrreason) {
+    case SSL_R_CERTIFICATE_VERIFY_FAILED:
+    case SSL_R_SSLV3_ALERT_UNSUPPORTED_CERTIFICATE:
+    case SSL_R_SSLV3_ALERT_BAD_CERTIFICATE:
+    case SSL_R_SSLV3_ALERT_CERTIFICATE_EXPIRED:
+    case SSL_R_SSLV3_ALERT_CERTIFICATE_REVOKED:
+    case SSL_R_SSLV3_ALERT_CERTIFICATE_UNKNOWN:
+    case SSL_R_SSLV3_ALERT_NO_CERTIFICATE:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+static void handle_ssl_lib_errors(COMDB2BUF *sb, int sslliberr, int nwritten)
+{
+    switch (sslliberr) {
+    case SSL_ERROR_ZERO_RETURN:
+        /* Peer has done a clean shutdown. */
+        sslio_close(sb, 1);
+        break;
+    case SSL_ERROR_SYSCALL:
+        sb->protocolerr = 0;
+        if (nwritten == 0 || errno == 0 || errno == ECONNRESET || errno == EPIPE) {
+            ssl_sfeprint(sb->sslerr, sizeof(sb->sslerr), my_ssl_eprintln, "Unexpected EOF observed.");
+            errno = ECONNRESET;
+        } else {
+            ssl_sfeprint(sb->sslerr, sizeof(sb->sslerr), my_ssl_eprintln, "IO error. errno %d.", errno);
+        }
+        sslio_free(sb);
+        break;
+    case SSL_ERROR_SSL:
+        errno = EIO;
+        /* OpenSSL may throw random SSL_ERROR_SSL errors (e.g., SSL_R_SSL_HANDSHAKE_FAILURE)
+           during turnaround when peer is being brought down. Let API retry on those errors.
+           Treat only a certificate error as a protocol error. */
+        sb->protocolerr = is_certificate_error(ERR_peek_error());
+        ssl_sfliberrprint(sb->sslerr, sizeof(sb->sslerr), my_ssl_eprintln, "A failure in SSL library occured");
+        sslio_free(sb);
+        break;
+    default: /* Unhandled errors */
+        errno = EIO;
+        sb->protocolerr = 1;
+        ssl_sfeprint(sb->sslerr, sizeof(sb->sslerr), my_ssl_eprintln,
+                     "Failed to establish connection with peer. SSL error = %d.", sslliberr);
+        break;
+    }
+}
+
+static int handle_sslio_rw_errors(COMDB2BUF *sb, int err, int nwritten, int *wantread, int *wantwrite)
+{
+    switch (err) {
+    case SSL_ERROR_WANT_READ:
+        sb->protocolerr = 0;
+        errno = EAGAIN;
+        if (wantread)
+            *wantread = 1;
+        if (wantwrite)
+            *wantwrite = 0;
+        return 0;
+    case SSL_ERROR_WANT_WRITE:
+        sb->protocolerr = 0;
+        errno = EAGAIN;
+        if (wantread)
+            *wantread = 0;
+        if (wantwrite)
+            *wantwrite = 1;
+        return 0;
+    default:
+        handle_ssl_lib_errors(sb, err, nwritten);
+        return -1;
+    }
+}
+
 SSL *CDB2BUF_FUNC(sslio_get_ssl)(COMDB2BUF *sb)
 {
     return sb->ssl;
@@ -51,15 +132,20 @@ static int sslio_pollin(COMDB2BUF *sb)
 
     do {
         pol.fd = sb->fd;
-        pol.events = POLLIN;
+        pol.events = (POLLIN | POLLPRI);
         /* Don't wait for remote if the flag is set */
         rc = poll(&pol, 1, sb->nowait ? 0 : (sb->readtimeout == 0 ? -1 : sb->readtimeout));
     } while (rc == -1 && errno == EINTR);
 
-    if (rc <= 0) /* timedout or error. */
+    if (rc <= 0) { /* timedout or error. */
+        ssl_sfeprint(sb->sslerr, sizeof(sb->sslerr), my_ssl_eprintln, "failed to poll rc %d errno %d", rc, errno);
         return rc;
-    if ((pol.revents & POLLIN) == 0)
+    }
+    if ((pol.revents & (POLLIN | POLLPRI)) == 0) {
+        ssl_sfeprint(sb->sslerr, sizeof(sb->sslerr), my_ssl_eprintln, "unexpected poll revents %d",
+                     -100000 + pol.revents);
         return -100000 + pol.revents;
+    }
 
     /* Can read. */
     return 1;
@@ -77,10 +163,15 @@ static int sslio_pollout(COMDB2BUF *sb)
         rc = poll(&pol, 1, sb->writetimeout == 0 ? -1 : sb->writetimeout);
     } while (rc == -1 && errno == EINTR);
 
-    if (rc <= 0) /* timedout or error. */
+    if (rc <= 0) { /* timedout or error. */
+        ssl_sfeprint(sb->sslerr, sizeof(sb->sslerr), my_ssl_eprintln, "failed to poll rc %d errno %d", rc, errno);
         return rc;
-    if ((pol.revents & POLLOUT) == 0)
+    }
+    if ((pol.revents & POLLOUT) == 0) {
+        ssl_sfeprint(sb->sslerr, sizeof(sb->sslerr), my_ssl_eprintln, "unexpected poll revents %d",
+                     -100000 + pol.revents);
         return -100000 + pol.revents;
+    }
 
     /* Can write. */
     return 1;
@@ -113,6 +204,10 @@ static int ssl_verify(COMDB2BUF *sb, ssl_mode mode, const char *dbname, int nid)
         if (SSL_IS_OPTIONAL(mode))
             mode += (SSL_REQUIRE - SSL_PREFER);
         sb->cert = SSL_get_peer_certificate(sb->ssl);
+#ifdef CDB2API_TEST
+        if (fail_null_server_cert)
+            sb->cert = NULL;
+#endif
         if (sb->cert == NULL) {
             ssl_sfeprint(sb->sslerr, sizeof(sb->sslerr), my_ssl_eprintln,
                          "Could not get peer certificate.");
@@ -171,6 +266,13 @@ static int sslio_accept_or_connect(COMDB2BUF *sb, SSL_CTX *ctx,
 {
     int rc, ioerr, fd, flags;
 
+#ifdef CDB2API_TEST
+    if (fail_null_ssl_ctx)
+        ctx = NULL;
+    else if (fail_ssl_accept_twice)
+        sb->ssl = (SSL *)0x1;
+#endif
+
     /* If SSL does not exist, return an error. */
     if (ctx == NULL) {
         ssl_sfeprint(sb->sslerr, sizeof(sb->sslerr), my_ssl_eprintln,
@@ -181,15 +283,24 @@ static int sslio_accept_or_connect(COMDB2BUF *sb, SSL_CTX *ctx,
     if (sb->ssl != NULL) {
         ssl_sfeprint(sb->sslerr, sizeof(sb->sslerr), my_ssl_eprintln,
                      "SSL connection has been established already.");
+#ifdef CDB2API_TEST
+        if (fail_ssl_accept_twice)
+            sb->ssl = NULL;
+#endif
         return EPERM;
     }
 
-    /* Create an SSL connection. */
-    sb->ssl = SSL_new(ctx);
+#ifdef CDB2API_TEST
+    if (fail_ssl_new)
+        sb->ssl = NULL;
+    else
+#endif
+        /* Create an SSL connection. */
+        sb->ssl = SSL_new(ctx);
     if (sb->ssl == NULL) {
         ssl_sfliberrprint(sb->sslerr, sizeof(sb->sslerr), my_ssl_eprintln,
                           "Failed to create SSL connection");
-        rc = ERR_get_error();
+        rc = -1;
         goto error;
     }
 
@@ -219,16 +330,41 @@ static int sslio_accept_or_connect(COMDB2BUF *sb, SSL_CTX *ctx,
     /* accept/connect SSL connection. */
 re_accept_or_connect:
     ERR_clear_error();
-    rc = SSL_func(sb->ssl);
+#ifdef CDB2API_TEST
+    if (fail_sslio_connect && (fail_sslio_zero_return || fail_sslio_syscall || fail_sslio_others))
+        rc = 0;
+    else
+#endif
+        rc = SSL_func(sb->ssl);
     if (rc != 1) {
         /* Handle SSL error code. */
         ioerr = SSL_get_error(sb->ssl, rc);
 
+#ifdef CDB2API_TEST
+        if (fail_sslio_zero_return) {
+            ioerr = SSL_ERROR_ZERO_RETURN;
+            fail_sslio_zero_return = 0;
+        } else if (fail_sslio_syscall) {
+            ioerr = SSL_ERROR_SYSCALL;
+            fail_sslio_syscall = 0;
+        } else if (fail_sslio_others) {
+            ioerr = SSL_ERROR_NONE;
+            fail_sslio_others = 0;
+        }
+#endif
+
         switch (ioerr) {
         case SSL_ERROR_WANT_READ: /* Renegotiate */
-            rc = sslio_pollin(sb);
-            if (rc > 0)
-                goto re_accept_or_connect;
+#ifdef CDB2API_TEST
+            /* This forces an incomplete SSL handshake */
+            if (!fail_ssl_poll) {
+#endif
+                rc = sslio_pollin(sb);
+                if (rc > 0)
+                    goto re_accept_or_connect;
+#ifdef CDB2API_TEST
+            }
+#endif
             sb->protocolerr = 0;
             break;
         case SSL_ERROR_WANT_WRITE: /* Renegotiate */
@@ -237,30 +373,8 @@ re_accept_or_connect:
                 goto re_accept_or_connect;
             sb->protocolerr = 0;
             break;
-        case SSL_ERROR_SYSCALL:
-            sb->protocolerr = 0;
-            if (rc == 0) {
-                ssl_sfeprint(sb->sslerr, sizeof(sb->sslerr), my_ssl_eprintln,
-                             "Unexpected EOF observed.");
-                errno = ECONNRESET;
-            } else {
-                ssl_sfeprint(sb->sslerr, sizeof(sb->sslerr), my_ssl_eprintln,
-                             "IO error. errno %d.", errno);
-            }
-            break;
-        case SSL_ERROR_SSL:
-            errno = EIO;
-            sb->protocolerr = 1;
-            ssl_sfliberrprint(sb->sslerr, sizeof(sb->sslerr), my_ssl_eprintln,
-                              "A failure in SSL library occured");
-            break;
         default:
-            errno = EIO;
-            sb->protocolerr = 1;
-            ssl_sfeprint(sb->sslerr, sizeof(sb->sslerr), my_ssl_eprintln,
-                         "Failed to establish connection with peer. "
-                         "SSL error = %d.",
-                         ioerr);
+            handle_ssl_lib_errors(sb, ioerr, rc);
             break;
         }
     } else if (ssl_verify(sb, verify, dbname, nid) != 0) {
@@ -328,58 +442,23 @@ reread:
     if (n <= 0)
         return n;
 
-    n = SSL_read(sb->ssl, cc, len);
+#ifdef CDB2API_TEST
+    if (fail_sslio_read)
+        n = 0;
+    else
+#endif
+        n = SSL_read(sb->ssl, cc, len);
     if (n <= 0) {
         ioerr = SSL_get_error(sb->ssl, n);
-        switch (ioerr) {
-        case SSL_ERROR_WANT_READ:
-            sb->protocolerr = 0;
-            errno = EAGAIN;
-            wantread = 1;
-            goto reread;
-        case SSL_ERROR_WANT_WRITE:
-            sb->protocolerr = 0;
-            errno = EAGAIN;
-            wantread = 0;
-            goto reread;
-        case SSL_ERROR_ZERO_RETURN:
-            /* Peer has done a clean shutdown. */
-            SSL_shutdown(sb->ssl);
-            SSL_free(sb->ssl);
-            sb->ssl = NULL;
-            if (sb->cert) {
-                X509_free(sb->cert);
-                sb->cert = NULL;
-            }
-            break;
-        case SSL_ERROR_SYSCALL:
-            sb->protocolerr = 0;
-            if (n == 0) {
-                ssl_sfeprint(sb->sslerr, sizeof(sb->sslerr), my_ssl_eprintln,
-                             "Unexpected EOF observed.");
-                errno = ECONNRESET;
-            } else {
-                ssl_sfeprint(sb->sslerr, sizeof(sb->sslerr), my_ssl_eprintln,
-                             "IO error. errno %d.", errno);
-            }
-            break;
-        case SSL_ERROR_SSL:
-            errno = EIO;
-            sb->protocolerr = 1;
-            ssl_sfliberrprint(sb->sslerr, sizeof(sb->sslerr), my_ssl_eprintln,
-                              "A failure in SSL library occured");
-            break;
-        default:
-            errno = EIO;
-            sb->protocolerr = 1;
-            ssl_sfeprint(sb->sslerr, sizeof(sb->sslerr), my_ssl_eprintln,
-                         "Failed to establish connection with peer. "
-                         "SSL error = %d.",
-                         ioerr);
-            break;
+#ifdef CDB2API_TEST
+        if (fail_sslio_read) {
+            ioerr = SSL_ERROR_NONE;
+            fail_sslio_read = 0;
         }
+#endif
+        if (handle_sslio_rw_errors(sb, ioerr, n, &wantread, NULL) == 0)
+            goto reread;
     }
-
     return n;
 }
 
@@ -395,61 +474,27 @@ rewrite:
     if (n <= 0)
         return n;
 
-    n = SSL_write(sb->ssl, cc, len);
+#ifdef CDB2API_TEST
+    if (fail_sslio_write)
+        n = 0;
+    else
+#endif
+        n = SSL_write(sb->ssl, cc, len);
     if (n <= 0) {
         ioerr = SSL_get_error(sb->ssl, n);
-        switch (ioerr) {
-        case SSL_ERROR_WANT_READ:
-            sb->protocolerr = 0;
-            errno = EAGAIN;
-            wantwrite = 0;
-            goto rewrite;
-        case SSL_ERROR_WANT_WRITE:
-            sb->protocolerr = 0;
-            errno = EAGAIN;
-            wantwrite = 1;
-            goto rewrite;
-        case SSL_ERROR_ZERO_RETURN:
-            /* Peer has done a clean shutdown. */
-            SSL_shutdown(sb->ssl);
-            SSL_free(sb->ssl);
-            sb->ssl = NULL;
-            if (sb->cert) {
-                X509_free(sb->cert);
-                sb->cert = NULL;
-            }
-            break;
-        case SSL_ERROR_SYSCALL:
-            sb->protocolerr = 0;
-            if (n == 0) {
-                ssl_sfeprint(sb->sslerr, sizeof(sb->sslerr), my_ssl_eprintln,
-                             "Unexpected EOF observed.");
-                errno = ECONNRESET;
-            } else {
-                ssl_sfeprint(sb->sslerr, sizeof(sb->sslerr), my_ssl_eprintln,
-                             "IO error. errno %d.", errno);
-            }
-        case SSL_ERROR_SSL:
-            errno = EIO;
-            sb->protocolerr = 1;
-            ssl_sfliberrprint(sb->sslerr, sizeof(sb->sslerr), my_ssl_eprintln,
-                              "A failure in SSL library occured");
-            break;
-        default:
-            errno = EIO;
-            sb->protocolerr = 1;
-            ssl_sfeprint(sb->sslerr, sizeof(sb->sslerr), my_ssl_eprintln,
-                         "Failed to establish connection with peer. "
-                         "SSL error = %d.",
-                         ioerr);
-            break;
+#ifdef CDB2API_TEST
+        if (fail_sslio_write) {
+            ioerr = SSL_ERROR_SYSCALL;
+            fail_sslio_write = 0;
         }
+#endif
+        if (handle_sslio_rw_errors(sb, ioerr, n, NULL, &wantwrite) == 0)
+            goto rewrite;
     }
-
     return n;
 }
 
-int CDB2BUF_FUNC(sslio_close)(COMDB2BUF *sb, int reuse)
+int CDB2BUF_FUNC(sslio_close)(COMDB2BUF *sb, int wait_for_peer)
 {
     /* Upon success, the 1st call to SSL_shutdown
        returns 0, and the 2nd returns 1. */
@@ -457,7 +502,7 @@ int CDB2BUF_FUNC(sslio_close)(COMDB2BUF *sb, int reuse)
     if (sb->ssl == NULL)
         return 0;
 
-    if (!reuse)
+    if (!wait_for_peer)
         SSL_set_shutdown(sb->ssl, SSL_SENT_SHUTDOWN);
     else {
         rc = SSL_shutdown(sb->ssl);
@@ -467,17 +512,21 @@ int CDB2BUF_FUNC(sslio_close)(COMDB2BUF *sb, int reuse)
             rc = 0;
     }
 
-    if (sb->cert) {
-        X509_free(sb->cert);
-        sb->cert = NULL;
-    }
-
-    SSL_free(sb->ssl);
-    sb->ssl = NULL;
+    sslio_free(sb);
     return rc;
 }
 
 int CDB2BUF_FUNC(sslio_pending)(COMDB2BUF *sb)
 {
     return SSL_pending(sb->ssl);
+}
+
+void CDB2BUF_FUNC(sslio_free)(COMDB2BUF *sb)
+{
+    if (sb->ssl == NULL)
+        return;
+    X509_free(sb->cert);
+    sb->cert = NULL;
+    SSL_free(sb->ssl);
+    sb->ssl = NULL;
 }

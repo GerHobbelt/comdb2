@@ -104,7 +104,7 @@ struct comdb2buf {
     SSL *ssl;
     X509 *cert;
     int protocolerr;
-    char sslerr[120];
+    char sslerr[SSL_ERRSTR_LEN];
 };
 
 int CDB2BUF_FUNC(cdb2buf_fileno)(COMDB2BUF *sb)
@@ -451,6 +451,9 @@ static int cdb2buf_fread_int(char *ptr, int size, int nitems,
 {
     int need = size * nitems;
     int done = 0;
+
+    if (sb == 0)
+        return -1;
 
     if (sb->rbuf == NULL) {
         /* lazily establish read buffer */

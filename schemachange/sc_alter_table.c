@@ -472,7 +472,6 @@ int do_alter_table(struct ireq *iq, struct schema_change_type *s,
         return SC_INTERNAL_ERROR;
     }
 
-    newdb->dtastripe = gbl_dtastripe; // we have only one setting currently
     newdb->odh = s->headers;
     /* don't lose precious flags like this */
     newdb->instant_schema_change = s->headers && s->instant_sc;
@@ -487,7 +486,6 @@ int do_alter_table(struct ireq *iq, struct schema_change_type *s,
             unlock_schema_lk();
         backout(newdb);
         cleanup_newdb(newdb);
-        Pthread_mutex_unlock(&csc2_subsystem_mtx);
         sc_errf(s, "Sqlite syntax check failed\n");
         return SC_CSC2_ERROR;
     } else {

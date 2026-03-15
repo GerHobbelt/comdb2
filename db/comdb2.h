@@ -516,6 +516,7 @@ struct summary_nodestats {
     struct in_addr addr;
     char *task;
     char *stack;
+    char *identity;
     int ref;
     int is_ssl;
 
@@ -1505,6 +1506,7 @@ struct ireq {
     // in an inline call to handle_buf
     void *authdata;
     char *argv0;
+    char *origin_argv0;
     int has_ssl;
     void *setup_data;
     char *identity;
@@ -1648,6 +1650,7 @@ extern int gbl_allow_old_authn;
 extern int gbl_uses_password;
 extern int gbl_unauth_tag_access;
 extern int gbl_uses_externalauth;
+extern int gbl_vtab_externalauth;
 extern int gbl_uses_simpleauth;
 extern int gbl_uses_externalauth_connect;
 extern int gbl_externalauth_warn;
@@ -3021,8 +3024,8 @@ void process_nodestats(void);
 void nodestats_report(FILE *fh, const char *prefix, int disp_rates);
 void nodestats_node_report(FILE *fh, const char *prefix, int disp_rates,
                            char *host);
-struct rawnodestats *get_raw_node_stats(const char *task, const char *stack,
-                                        char *host, int fd, int is_ssl);
+struct rawnodestats *get_raw_node_stats(const char *task, const char *stack, const char *id, char *host, int fd,
+                                        int is_ssl);
 int release_node_stats(const char *task, const char *stack, char *host);
 struct summary_nodestats *get_nodestats_summary(unsigned *nodes_cnt,
                                                 int disp_rates);

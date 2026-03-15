@@ -27,7 +27,7 @@ static const char revid[] = "$Id: db_am.c,v 11.112 2003/09/13 19:23:42 bostic Ex
 #include "dbinc/mp.h"
 #include "dbinc/qam.h"
 
-#include <walkback.h>
+#include <comdb2_walkback.h>
 #include <pthread.h>
 #include <stdlib.h>
 #if defined (UFID_HASH_DEBUG)
@@ -236,7 +236,7 @@ __db_cursor_int(dbp, txn, dbtype, root, is_opd, lockerid, dbcp, flags)
 #ifndef TESTSUITE
 #ifndef __linux__
 	if (gbl_berk_track_cursors)
-		stack_pc_getlist(dbc->stackinfo.stack, MAXSTACKDEPTH,
+		comdb2_stack_pc_getlist(dbc->stackinfo.stack, MAXSTACKDEPTH,
 		    &dbc->stackinfo.nframes);
 	else
 #else

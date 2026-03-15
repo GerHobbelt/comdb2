@@ -1813,6 +1813,8 @@ int handle_sql_begin(struct sqlthdstate *thd, struct sqlclntstate *clnt,
     reqlog_logf(thd->logger, REQL_QUERY, "\"%s\" new transaction\n",
                 (clnt->sql) ? clnt->sql : "(???.)");
 
+    clnt->use_2pc = gbl_2pc;
+
     /* Latch the last commit LSN */
     assert(!clnt->modsnap_in_progress);
     if (clnt->dbtran.mode == TRANLEVEL_MODSNAP && (populate_modsnap_state(clnt) != 0)) {
@@ -5321,8 +5323,11 @@ void cleanup_clnt(struct sqlclntstate *clnt)
     memset(clnt->work.aFingerprint, 0, FINGERPRINTSZ);
 
     clear_session_tbls(clnt);
-    free_authdata(clnt);
-    clnt->authdata = NULL;
+    /* Don't free authdata on parallel SQL shards */
+    if (clnt->authdata && !(clnt->conns || DOHSQL_CLIENT)) {
+        free_authdata(clnt);
+        clnt->authdata = NULL;
+    }
 
     free_client_adj_col_names(clnt);
 
@@ -5345,6 +5350,8 @@ void cleanup_clnt(struct sqlclntstate *clnt)
     if (clnt->modsnap_in_progress) {
         clear_modsnap_state(clnt);
     }
+    free(clnt->origin_argv0);
+    clnt->origin_argv0 = NULL;
 
     reset_authz_hash(clnt, 1);
 }
@@ -5517,7 +5524,8 @@ void reset_clnt(struct sqlclntstate *clnt, int initial)
         free(clnt->context[i]);
     }
     free(clnt->context);
-    if (clnt->authdata) {
+    /* Don't free authdata on parallel SQL shards */
+    if (clnt->authdata && !(clnt->conns || DOHSQL_CLIENT)) {
         free_authdata(clnt);
         clnt->authdata = NULL;
     }
@@ -6759,8 +6767,8 @@ int check_appsock_limit(int is_admin)
         time_t now = time(NULL);
         if (now != last) {
             logmsg(LOGMSG_USER,
-                   "Exhausted appsock connections, total %d connections denied-connection count=%" PRId64 "\n",
-                   current, gbl_denied_appsock_connection_count);
+                   "Exhausted appsock connections, total %d connections denied-connection count=%" PRId64 "\n", current,
+                   gbl_denied_appsock_connection_count);
             last = now;
         }
         return -1;

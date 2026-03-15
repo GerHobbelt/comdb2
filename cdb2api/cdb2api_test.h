@@ -1,6 +1,8 @@
 #ifndef INCLUDED_CDB2API_TEST_H
 #define INCLUDED_CDB2API_TEST_H
 
+#include <stdio.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif /* __cplusplus */
@@ -17,6 +19,7 @@ int get_num_sockpool_recv(void);
 int get_num_sockpool_send(void);
 int get_num_sockpool_send_timeouts(void);
 int get_num_sockpool_recv_timeouts(void);
+int get_gbl_event_version(void);
 
 void set_fail_dbhosts_invalid_response(int);
 void set_fail_dbhosts_bad_response(int);
@@ -63,7 +66,7 @@ void set_fail_sslio_others(int);
 void set_fail_key_ownership(int);
 void set_fake_root_key(int);
 void set_override_dbname_in_cert(int);
-// void set_override_hostname_in_cert(int);
+void set_override_hostname_in_cert(int);
 void set_fail_reverse_dns(int);
 void set_fail_forward_dns(int);
 void set_fail_null_server_cert(int);
@@ -81,19 +84,21 @@ void set_cdb2api_test_dbname_cfg(const char *);
 struct cdb2_hndl;
 const char *get_default_cluster(void);
 const char *get_default_cluster_hndl(struct cdb2_hndl *);
-int get_gbl_event_version(void);
 
 void cdb2_set_max_retries(int max_retries);
 void cdb2_set_min_retries(int min_retries);
 
-void cdb2_cluster_info(cdb2_hndl_tp *hndl, char **cluster, int *ports, int max, int *count);
-const char *cdb2_cnonce(cdb2_hndl_tp *hndl);
-int cdb2_snapshot_file(cdb2_hndl_tp *hndl, int *file, int *offset);
-void cdb2_dump_ports(cdb2_hndl_tp *hndl, FILE *out);
+void cdb2_cluster_info(struct cdb2_hndl *hndl, char **cluster, int *ports, int max, int *count);
+const char *cdb2_cnonce(struct cdb2_hndl *hndl);
+int cdb2_snapshot_file(struct cdb2_hndl *hndl, int *file, int *offset);
+void cdb2_dump_ports(struct cdb2_hndl *hndl, FILE *out);
+void cdb2_set_debug_trace(struct cdb2_hndl *hndl);
+void cdb2_unset_debug_trace(struct cdb2_hndl *hndl);
 
 // Defined in Bloomberg plugins, not used in OSS builds/tests.
 void list_installed_addons(const char ***installed, int *ninstalls);
 
+void reprocess_env_vars(void);
 #if defined __cplusplus
 }
 #endif /* __cplusplus */

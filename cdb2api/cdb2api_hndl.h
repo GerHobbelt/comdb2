@@ -104,6 +104,7 @@ typedef struct cdb2_ssl_sess cdb2_ssl_sess;
 struct cdb2_hndl {
     char dbname[DBNAME_LEN];
     char type[TYPE_LEN];
+    int resolv_def; /* 1 if type argument is "default" */
     char hosts[MAX_NODES][CDB2HOSTNAME_LEN];
     uint64_t timestampus; // client query timestamp of first try
     int ports[MAX_NODES];
@@ -216,7 +217,6 @@ struct cdb2_hndl {
 
     /* X509 attribute to check database name against */
     int nid_dbname;
-    char *env_tz;
     char stack[MAX_STACK];
     int send_stack;
     int request_fp; /* 1 if requesting the fingerprint; 0 otherwise. */

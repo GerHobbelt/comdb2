@@ -1,12 +1,13 @@
 set(src
   cdb2api.c
+  cdb2api_ssl_test.c
   ${PROJECT_BINARY_DIR}/protobuf/sqlquery.pb-c.c
   ${PROJECT_BINARY_DIR}/protobuf/sqlresponse.pb-c.c
   ${PROJECT_SOURCE_DIR}/util/hostname_support.c
   ${PROJECT_SOURCE_DIR}/util/comdb2buf.c
   ${PROJECT_SOURCE_DIR}/util/ssl_glue.c
   ${PROJECT_SOURCE_DIR}/util/ssl_support.c
-  ${PROJECT_SOURCE_DIR}/util/walkback.c
+  ${PROJECT_SOURCE_DIR}/util/comdb2_walkback.c
 )
 
 set_source_files_properties(

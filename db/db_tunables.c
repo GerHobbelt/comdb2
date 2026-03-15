@@ -402,7 +402,7 @@ extern unsigned long long rollat;
 extern int thread_debug;
 extern int dump_resources_on_thread_exit;
 
-/* util/walkback.c */
+/* util/comdb2_walkback.c */
 extern int gbl_walkback_enabled;
 extern int gbl_warnthresh;
 
@@ -624,6 +624,8 @@ int gbl_nudge_replication_when_idle = 100;
 
 extern int gbl_new_connection_grace_ms;
 extern int gbl_accept_headroom;
+extern int gbl_db_track_open;
+extern int gbl_clear_ufid_on_db_close;
 
 int parse_int64(const char *value, int64_t *num);
 

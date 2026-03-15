@@ -238,6 +238,7 @@ int64_t gbl_num_auth_allowed = 0;
 int64_t gbl_num_auth_denied = 0;
 int gbl_allow_old_authn = 0;
 int gbl_uses_externalauth = 0;
+int gbl_vtab_externalauth = 1;
 int gbl_uses_simpleauth = 0;
 int gbl_uses_externalauth_connect = 0;
 int gbl_externalauth_warn = 0;
@@ -2876,7 +2877,6 @@ static int db_finalize_and_sanity_checks(struct dbenv *dbenv)
 
     for (ii = 0; ii < dbenv->num_dbs; ii++) {
         struct dbtable * db = dbenv->dbs[ii];
-        db->dtastripe = 1;
 
         for (jj = 0; jj < dbenv->num_dbs; jj++) {
             if (jj != ii) {
