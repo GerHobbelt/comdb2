@@ -2851,19 +2851,48 @@ static int check_thd_gen(struct sqlthdstate *thd, struct sqlclntstate *clnt, int
     return SQLITE_OK;
 }
 
-int release_locks_int(const char *trace, const char *func, int line, struct sqlclntstate *clnt)
+static const char *rlocks_reason_str(rlocks_reason_t reason)
 {
+    switch (reason) {
+    case RLOCKS_REASON_SI_LOCKWAIT:
+        return "replication is waiting on si-session";
+    case RLOCKS_REASON_LOCKWAIT:
+        return "replication is waiting on session";
+    case RLOCKS_REASON_RANDOM:
+        return "random release";
+    case RLOCKS_REASON_LOCK_DESIRED:
+        return "release locks on emit-row for lock-desired";
+    case RLOCKS_REASON_EMIT_ROW:
+        return "release locks on emit-row";
+    case RLOCKS_REASON_LONG_REPWAIT:
+        return "long repwait at emit-row";
+    case RLOCKS_REASON_SLOW_READER:
+        return "slow reader";
+    default:
+        return "unknown";
+    }
+}
+
+int release_locks_int(rlocks_reason_t reason, const char *func, int line, struct sqlclntstate *clnt, uint32_t rd_flags)
+{
+    struct sql_thread *thd = pthread_getspecific(query_info_key);
     if (!clnt) {
-        struct sql_thread *thd = pthread_getspecific(query_info_key);
         if (thd) clnt = thd->clnt;
     }
     if (!clnt || !clnt->dbtran.cursor_tran) return -1;
     extern int gbl_sql_release_locks_trace;
     if (gbl_sql_release_locks_trace) {
         logmsg(LOGMSG_USER, "Releasing locks for lockid %d, %s\n",
-               bdb_get_lid_from_cursortran(clnt->dbtran.cursor_tran), trace);
+               bdb_get_lid_from_cursortran(clnt->dbtran.cursor_tran), rlocks_reason_str(reason));
     }
-    return recover_deadlock_flags(thedb->bdb_env, clnt, NULL, -1, func, line, 0);
+    /* Before dropping locks for a page-lock waiter, sync any lagging deferred
+       data cursors to their paired index cursor's genid so a deferred seek
+       resolved after the release still finds its row (see
+       sync_index_data_cursors). */
+    if ((reason == RLOCKS_REASON_LOCKWAIT || (rd_flags & RECOVER_DEADLOCK_PAGELOCKS_ONLY)) && thd &&
+        clnt->recover_deadlock_sync_dta && !clnt->recover_deadlock_skip_sync_dta)
+        sync_index_data_cursors(thd);
+    return recover_deadlock_flags(thedb->bdb_env, clnt, NULL, -1, func, line, rd_flags);
 }
 
 /* Release-locks if rep-thread is blocked longer than this many ms */
@@ -2879,7 +2908,7 @@ int release_locks_on_emit_row(struct sqlclntstate *clnt)
 
     /* Always release if we're emitting during a master change */
     if (bdb_lock_desired(thedb->bdb_env))
-        return release_locks_int("release locks on emit-row for lock-desired", __func__, __LINE__, clnt);
+        return release_locks_int(RLOCKS_REASON_LOCK_DESIRED, __func__, __LINE__, clnt, 0);
 
     /* Short circuit if check-waiters or tunable is disabled */
     if (!gbl_locks_check_waiters)
@@ -2891,7 +2920,7 @@ int release_locks_on_emit_row(struct sqlclntstate *clnt)
     /* Release locks randomly for testing */
     if (gbl_sql_random_release_interval &&
         !(rand() % gbl_sql_random_release_interval))
-        return release_locks_int("random release emit-row", __func__, __LINE__, clnt);
+        return release_locks_int(RLOCKS_REASON_RANDOM, __func__, __LINE__, clnt, 0);
 
     /* Short circuit if we don't have any waiters */
     if (!bdb_curtran_has_waiters(thedb->bdb_env, clnt->dbtran.cursor_tran))
@@ -2899,12 +2928,12 @@ int release_locks_on_emit_row(struct sqlclntstate *clnt)
 
     /* We're emitting a row & have waiters */
     if (!gbl_rep_wait_release_ms || thedb->master == gbl_myhostname)
-        return release_locks_int("release locks on emit-row", __func__, __LINE__, clnt);
+        return release_locks_int(RLOCKS_REASON_EMIT_ROW, __func__, __LINE__, clnt, 0);
 
     /* We're emitting a row and are blocking replication */
     if (rep_lock_time_ms &&
         (comdb2_time_epochms() - rep_lock_time_ms) > gbl_rep_wait_release_ms)
-        return release_locks_int("long repwait at emit-row", __func__, __LINE__, clnt);
+        return release_locks_int(RLOCKS_REASON_LONG_REPWAIT, __func__, __LINE__, clnt, 0);
 
     return 0;
 }
@@ -3110,7 +3139,7 @@ static void _prepare_error(struct sqlthdstate *thd,
         dohsql_handle_delayed_syntax_error(clnt);
 }
 
-static int send_run_error(struct sqlclntstate *clnt, const char *err, int rc)
+int send_run_error(struct sqlclntstate *clnt, const char *err, int rc)
 {
     Pthread_mutex_lock(&clnt->wait_mutex);
     clnt->ready_for_heartbeats = 0;
@@ -3612,7 +3641,8 @@ carray_err:     *err = sqlite3_mprintf("carray_bind: invalid param:%s count:%d t
         }
     }
 out:if (rc) {
-        *err = sqlite3_mprintf("bad parameter name:%s type:%d\n", p.name, p.type);
+        /* same msg as the SP path (lua/sp.c) */
+        *err = sqlite3_mprintf("bad parameter name:%s type:%d", p.name, p.type);
     }
     return rc;
 }
@@ -4175,7 +4205,7 @@ static void sqlite_done(struct sqlthdstate *thd, struct sqlclntstate *clnt,
         clear_modsnap_state(clnt);
     }
 
-    if ((rec->status & CACHE_HAS_HINT) && rec->sql != clnt->sql && gbl_eventlog_fullhintsql) { 
+    if ((rec->status & CACHE_HAS_HINT) && rec->sql != clnt->sql && gbl_eventlog_fullhintsql) {
         clnt->hint_sql_ref = create_string_ref(rec->sql);
         reqlog_set_sql(thd->logger, clnt->hint_sql_ref);
     }
@@ -4909,6 +4939,18 @@ static int can_execute_sql_query_now(
   return 1;
 }
 
+void sqlengine_appsock_done(struct sqlclntstate *clnt)
+{
+    if (clnt->sql_ref) {
+        put_ref(&clnt->sql_ref);
+    }
+
+    osql_log_time_done(clnt);
+    clnt_change_state(clnt, CONNECTION_IDLE);
+    debug_close_clnt(clnt);
+    signal_clnt_as_done(clnt);
+}
+
 void sqlengine_work_appsock(struct sqlthdstate *thd, struct sqlclntstate *clnt)
 {
     struct sql_thread *sqlthd = thd->sqlthd;
@@ -4920,7 +4962,7 @@ void sqlengine_work_appsock(struct sqlthdstate *thd, struct sqlclntstate *clnt)
     if (clnt->discard_this) {
         thd->sqlthd->stop_this_statement = 1;
         clnt->discard_this = 0;
-    } else 
+    } else
         thd->sqlthd->stop_this_statement = 0;
 
     thr_set_user("appsock", (intptr_t)clnt->appsock_id);
@@ -5004,14 +5046,7 @@ void sqlengine_work_appsock(struct sqlthdstate *thd, struct sqlclntstate *clnt)
     clnt->osql.timings.query_finished = osql_log_time();
 
 done:
-    if (clnt->sql_ref) {
-        put_ref(&clnt->sql_ref);
-    }
-
-    osql_log_time_done(clnt);
-    clnt_change_state(clnt, CONNECTION_IDLE);
-    debug_close_clnt(clnt);
-    signal_clnt_as_done(clnt);
+    sqlengine_appsock_done(clnt);
 
     thrman_setid(thrman_self(), "[done]");
 }
@@ -5766,8 +5801,10 @@ int recover_deadlock_evbuffer(struct sqlclntstate *clnt)
         if (waiters) logmsg(LOGMSG_USER, "%s waiters:%d clnt:%s count:%d delay:%d\n", __func__, waiters, clnt->sql, clnt->deadlock_recovered, ms);
         else logmsg(LOGMSG_USER, "%s lock-desired:%d clnt:%s count:%d delay:%d\n", __func__, lock_desired, clnt->sql, clnt->deadlock_recovered, ms);
     } else {
-        if (waiters) logmsg(LOGMSG_USER, "%s waiters:%d delay:%d\n", __func__, waiters, ms);
-        else logmsg(LOGMSG_USER, "%s lock-desired:%d delay:%d\n", __func__, lock_desired, ms);
+        if (waiters)
+            logmsg(LOGMSG_USER, "%s waiters:%d delay:%d\n", __func__, waiters, ms);
+        else
+            logmsg(LOGMSG_USER, "%s lock-desired:%d delay:%d\n", __func__, lock_desired, ms);
     }
     return recover_deadlock_flags(thedb->bdb_env, clnt, NULL, ms, __func__, __LINE__, flags);
 }
@@ -5785,7 +5822,7 @@ static int recover_deadlock_sbuf(struct sqlclntstate *clnt)
 
     /* Sql thread */
     if (thd) {
-        if (release_locks_int("slow reader", __func__, __LINE__, clnt) != 0) {
+        if (release_locks_int(RLOCKS_REASON_SLOW_READER, __func__, __LINE__, clnt, 0) != 0) {
             assert(bdb_lockref() == 0);
             logmsg(LOGMSG_ERROR, "%s release_locks failed\n", __func__);
             return 1;
@@ -6244,6 +6281,9 @@ static const char* connstate_str(enum connection_state s) {
         case CONNECTION_RUNNING:
             return "CONNECTION_RUNNING";
 
+        case CONNECTION_RETRY_WAIT:
+            return "CONNECTION_RETRY_WAIT";
+
         default:
             return "???";
     }
@@ -6255,8 +6295,9 @@ static int32_t active_connections = 0;
 /* Call with state_lk held */
 static void update_active_connection(struct sqlclntstate *clnt)
 {
-    int active = clnt->in_sql_evbuffers && (clnt->state == CONNECTION_QUEUED || clnt->state == CONNECTION_RUNNING ||
-                                            (clnt->state == CONNECTION_IDLE && in_client_trans(clnt)));
+    int active = clnt->in_sql_evbuffers &&
+                 (clnt->state == CONNECTION_QUEUED || clnt->state == CONNECTION_RUNNING ||
+                  clnt->state == CONNECTION_RETRY_WAIT || (clnt->state == CONNECTION_IDLE && in_client_trans(clnt)));
     if (active != clnt->in_active_count) {
         ATOMIC_ADD32(active_connections, active ? 1 : -1);
         clnt->in_active_count = active;
@@ -6327,6 +6368,12 @@ int sql_check_errors(struct sqlclntstate *clnt, sqlite3 *sqldb,
         /* check for convertion failure, stored in clnt->fail_reason */
         if (clnt->fail_reason.reason != CONVERT_OK)
             rc = ERR_CONVERT_DTA;
+        *errstr = sqlite3_errmsg(sqldb);
+        break;
+
+    case SQLITE_AUTH:
+        /* vtab access check fails at step time; report it as an access error */
+        rc = SQLITE_ACCESS;
         *errstr = sqlite3_errmsg(sqldb);
         break;
 
@@ -6741,9 +6788,11 @@ static void gather_connection_int(struct connection_info *c, struct sqlclntstate
     c->state_int = clnt->state;
     c->time_in_state_int = clnt->state_start_time;
     c->is_admin = clnt->admin;
+    c->identity = clnt->externalAuthUser ? strdup(clnt->externalAuthUser) : NULL;
+    Pthread_mutex_lock(&clnt->state_lk);
+    /* state_lk keeps the event thread from freeing ssl data under us */
     c->is_ssl = clnt->plugin.has_ssl(clnt);
     c->has_cert = clnt->plugin.has_x509(clnt);
-    c->identity = clnt->externalAuthUser ? strdup(clnt->externalAuthUser) : NULL;
     if (!c->has_cert) {
         c->common_name = NULL;
     } else {
@@ -6751,7 +6800,6 @@ static void gather_connection_int(struct connection_info *c, struct sqlclntstate
         clnt->plugin.get_x509_attr(clnt, NID_commonName, c->common_name_str, sizeof(c->common_name_str));
         c->common_name = c->common_name_str;
     }
-    Pthread_mutex_lock(&clnt->state_lk);
     if ((clnt->state == CONNECTION_RUNNING || clnt->state == CONNECTION_QUEUED) &&
          clnt->osql.replay == OSQL_RETRY_NONE /* a replaying clnt won't have a clnt->sql */) {
         char zFingerprint[FINGERPRINTSZ * 2 + 1] = {0};
@@ -6832,8 +6880,8 @@ void cancel_connections(int only_queued, uuid_t uuid, char *fp)
                     clnt->discard_this = 1;
                     logmsg(LOGMSG_WARN, "%s:%d Cancelling %s\n", __func__,  __LINE__, clnt->sql);
                 }
-            } else if (clnt->state == CONNECTION_RUNNING ||
-                    clnt->state == CONNECTION_QUEUED) {
+            } else if (clnt->state == CONNECTION_RUNNING || clnt->state == CONNECTION_QUEUED ||
+                       clnt->state == CONNECTION_RETRY_WAIT) {
                 clnt->discard_this = 1;
                 logmsg(LOGMSG_WARN, "%s:%d Cancelling %s\n", __func__,  __LINE__, clnt->sql);
             }
@@ -7198,11 +7246,10 @@ static inline void init_internal_sql_clnt(struct sqlclntstate *clnt, struct sche
 }
 
 static inline void init_mem_info(struct mem_info *info, struct sqlclntstate *clnt, struct schema *sc,
-                                 blob_buffer_t *outblob, const char *tzname,
-                                 struct convert_failure *fail_reason) 
+                                 blob_buffer_t *outblob, const char *tzname, struct convert_failure *fail_reason)
 {
     if (!tzname || !tzname[0]) tzname = "America/New_York";
-    
+
     info->s = sc;
     info->m = ((struct schema_mem *)clnt->schema_mems)->mout;
     info->tzname = tzname;
@@ -7215,7 +7262,7 @@ static inline void init_mem_info(struct mem_info *info, struct sqlclntstate *cln
 int run_internal_sql_function(void *outbuf, struct field *dest, const char *sqlfn,
                               struct schema *sc, blob_buffer_t *outblob, const char *tzname,
                               struct convert_failure *fail_reason)
-{   
+{
     if (strlen(sqlfn) < 1) return -1;
 
     int rc = 0;
@@ -7223,10 +7270,10 @@ int run_internal_sql_function(void *outbuf, struct field *dest, const char *sqlf
     struct schema_mem sm = {0};
     Mem mout = {0};
     sm.mout = &mout;
-    
+
     init_internal_sql_clnt(&clnt, &sm);
     char *stmt = sqlite3_mprintf("select %s", sqlfn);
-    
+
     if (run_internal_sql_clnt(&clnt, stmt)) {
         rc = -1;
         goto done;
@@ -7234,10 +7281,10 @@ int run_internal_sql_function(void *outbuf, struct field *dest, const char *sqlf
 
     struct mem_info info = {0};
     struct field_conv_opts_tz convopts = {.flags = 0};
-    
-    init_mem_info(&info, &clnt, sc, outblob, tzname, fail_reason); 
+
+    init_mem_info(&info, &clnt, sc, outblob, tzname, fail_reason);
     info.convopts = &convopts;
-    
+
     if (mem_to_ondisk(outbuf, dest, &info, NULL)) {
         rc = -1;
         goto done;
@@ -7248,10 +7295,10 @@ done:
         Mem *mout = ((struct schema_mem *)clnt.schema_mems)->mout;
         if (mout && mout->zMalloc) free(mout->zMalloc);
     }
-    
+
     end_internal_sql_clnt(&clnt);
     sqlite3_free(stmt);
-    
+
     return rc;
 }
 

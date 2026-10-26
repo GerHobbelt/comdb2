@@ -2511,6 +2511,9 @@ int bdb_rep_deadlocks(bdb_state_type *bdb_state, int64_t *nrep_deadlocks);
 int bdb_run_logical_recovery(bdb_state_type *bdb_state, int locks_only);
 
 int delete_logfile_txns_commit_lsn_map(bdb_state_type *bdb_state, int file);
+#ifdef COMDB2_TEST
+int commit_lsn_map_selftest(void);
+#endif
 
 int bdb_set_logical_live_sc(bdb_state_type *bdb_state, int lock);
 int bdb_clear_logical_live_sc(bdb_state_type *bdb_state, int lock);
@@ -2532,6 +2535,10 @@ int bdb_trans_track(bdb_state_type *bdb_state, tran_type *tran);
 
 int bdb_debug_log(bdb_state_type *bdb_state, tran_type *tran, int op);
 
+/* Log a debug record carrying data in tran.  Recovery and replication ignore
+ * it, so it advances the log without modifying any file. */
+int bdb_debug_log_data(bdb_state_type *bdb_state, tran_type *tran, int op, void *data, int len);
+
 /* Return 1 if this node is master, 0 otherwise */
 int bdb_iam_master(bdb_state_type *bdb_state);
 
@@ -2546,8 +2553,22 @@ int bdb_queuedb_has_seq(bdb_state_type *);
 void dispatch_waiting_clients(void);
 
 struct sqlclntstate;
-int release_locks_int(const char *trace, const char *func, int line, struct sqlclntstate *);
-#define release_locks(trace) release_locks_int(trace, __func__, __LINE__, NULL)
+typedef enum {
+    RLOCKS_REASON_SI_LOCKWAIT,  /* page lock waiter on SI/serial session */
+    RLOCKS_REASON_LOCKWAIT,     /* page lock waiter on non-SI session */
+    RLOCKS_REASON_RANDOM,       /* random release (testing) */
+    RLOCKS_REASON_LOCK_DESIRED, /* global BDB write lock desired */
+    RLOCKS_REASON_EMIT_ROW,     /* waiters at row emit */
+    RLOCKS_REASON_LONG_REPWAIT, /* long rep wait at row emit */
+    RLOCKS_REASON_SLOW_READER,  /* slow reader */
+} rlocks_reason_t;
+int release_locks_int(rlocks_reason_t reason, const char *func, int line, struct sqlclntstate *, uint32_t rd_flags);
+/* full release: drops page locks AND the curtran (hence table locks) */
+#define release_locks(reason) release_locks_int(reason, __func__, __LINE__, NULL, 0)
+/* narrow release: drops page locks but keeps the curtran, so table locks are
+ * retained and a schema change cannot run inside the window (see
+ * RECOVER_DEADLOCK_PAGELOCKS_ONLY) */
+#define release_pagelocks(reason) release_locks_int(reason, __func__, __LINE__, NULL, RECOVER_DEADLOCK_PAGELOCKS_ONLY)
 
 int bdb_keylen(bdb_state_type *bdb_state, int ixnum);
 

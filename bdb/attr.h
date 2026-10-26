@@ -318,10 +318,10 @@ DEF_ATTR(REP_MEMSIZE, rep_memsize, QUANTITY, 524288,
          "Maximum size for a local copy of log records for transaction "
          "processors on replicants. Larger transactions will read from the log "
          "directly.")
-DEF_ATTR(ELECT_DISABLE_NETSPLIT_PATCH, elect_forbid_perfect_netsplit, BOOLEAN,
-         1, "When false, on a net split, the side with the master keeps it "
-            "instead of downgrading. New masters still can't be elected "
-            "without a quorum.")
+DEF_ATTR(ELECT_DISABLE_NETSPLIT_PATCH, elect_forbid_perfect_netsplit, BOOLEAN, 0,
+         "When false, on a net split, the side with the master keeps it "
+         "instead of downgrading. New masters still can't be elected "
+         "without a quorum.")
 DEF_ATTR(OSYNC, osync, BOOLEAN, 0, "Enables O_SYNC on data files (reads still "
                                    "go through FS cache) if directio isn't "
                                    "set.")
@@ -487,8 +487,7 @@ DEF_ATTR(UDP_DROP_WARN_TIME, udp_drop_warn_time, SECS, 300,
          "Print no more than one warning per UDP_DROP_WARN_TIME seconds.")
 DEF_ATTR(UDP_AVERAGE_OVER_EPOCHS, udp_average_over_epochs, QUANTITY, 4,
          "Average over these many TCP epochs.")
-DEF_ATTR(RAND_UDP_FAILS, rand_udp_fails, QUANTITY, 0,
-         "Rate of drop of UDP packets (for testing).")
+DEF_ATTR(RAND_UDP_FAILS, rand_udp_fails, PERCENT, 0, "Percentage of outgoing UDP packets to drop (for testing).")
 DEF_ATTR(HOSTILE_TAKEOVER_RETRIES, hostile_takeover_retries, QUANTITY, 0,
          "Attempt to take over mastership if the master machine is marked "
          "offline, and the current machine is online.")

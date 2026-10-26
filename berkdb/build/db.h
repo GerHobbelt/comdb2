@@ -719,6 +719,7 @@ struct __db_log_cursor {
 	DB_ENV	 *dbenv;		/* Enclosing dbenv. */
 
 	DB_FH	 *c_fhp;		/* File handle. */
+	u_int32_t c_fnum;		/* File number c_fhp is open on. */
 	DB_LSN	  c_lsn;		/* Cursor: LSN */
 	u_int32_t c_len;		/* Cursor: record length */
 	u_int32_t c_prev;		/* Cursor: previous record's offset */
@@ -1353,6 +1354,8 @@ struct __db_rep_stat {
 	int lc_cache_size;		/* Current size of lc cache */
 	uint32_t durable_gen;
 	DB_LSN durable_lsn;
+	uint32_t committed_gen;
+	DB_LSN committed_lsn;
 };
 
 
@@ -2465,6 +2468,8 @@ struct __db_env {
 				   const DB_LSN *, char*, int, void *));
 	int	 (*rep_ignore) 
 			__P((const char *));
+	int	 (*rep_can_vote)
+			__P((DB_ENV *, const char *));
 	void *(*rep_is_log_trigger) 
 			__P((const char *));
 	int  (*rep_log_trigger_cb)
@@ -2720,6 +2725,7 @@ struct __db_env {
 	int  (*set_rep_db_pagesize) __P((DB_ENV *, int));
 	int  (*get_rep_db_pagesize) __P((DB_ENV *, int *));
 	int  (*set_rep_ignore) __P((DB_ENV *, int (*func)(const char *filename)));
+	int  (*set_rep_can_vote) __P((DB_ENV *, int (*func)(DB_ENV *, const char *host)));
 	int  (*set_log_trigger) __P((DB_ENV *, void *(*is_trigger)(const char *filename),
 					int (*trigger_cb)(void *, const DB_LSN *lsn, const DB_LSN *commit_lsn, const char *filename, u_int32_t op, const void *log)));
 	void *tx_handle;		/* Txn handle and methods. */
@@ -2980,21 +2986,31 @@ struct __utxnid {
 	LINKC_T(struct __utxnid) lnk;
 };
 
+struct __utxnid_slab;
+
 struct __logfile_txn_list {
 	u_int32_t file_num;
-	hash_t *commit_utxnids;
+	u_int32_t nlive;			/* its transactions still in the map */
+	struct __utxnid_slab *slabs;	/* where they are kept, newest first */
 };
 
 struct __utxnid_track {
-	u_int64_t utxnid;
+	u_int64_t utxnid;		/* 0 once removed */
 	DB_LSN commit_lsn;
+	struct __utxnid_track *next;	/* next in its hash bucket */
 };
 
 struct __txn_commit_map {
 	pthread_mutex_t txmap_mutexp;
 	int64_t highest_logfile;
 	int64_t smallest_logfile;
-	hash_t *transactions;
+	int64_t nentries;
+	int64_t peak_entries;
+	int64_t nresizes;
+	int64_t nslabs;
+	int64_t nslots;			/* slots in all slabs, used or not */
+	UTXNID_TRACK **buckets;		/* utxnid hash, 1 << bits of them */
+	u_int32_t bits;
 	hash_t *logfile_lists;
 };
 

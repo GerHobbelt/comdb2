@@ -5737,7 +5737,7 @@ static int l_send_back_row(Lua lua, sqlite3_stmt *stmt, int nargs, int locked)
          * air to check if bdb_lock_desired */
         while ((rc = pthread_mutex_trylock(parent->emit_mutex)) == EBUSY) {
             if (bdb_lock_desired(thedb->bdb_env)) {
-                rc = release_locks("release locks on emit-row for lock-desired");
+                rc = release_locks(RLOCKS_REASON_LOCK_DESIRED);
                 if (rc) {
                     logmsg(LOGMSG_ERROR, "%s release_locks_on_emit_row %d\n", __func__, rc);
                     return rc;
@@ -6358,7 +6358,7 @@ static int push_args(const char **argstr, struct sqlclntstate *clnt, char **err,
     if (rc != arg_end) {
         *err = malloc(64);
         if (arg.type == arg_param) {
-            snprintf0(*err, 60, "bad parameter name:%s pos:%d type:%d", arg.buf + 1, argcnt, rc);
+            snprintf0(*err, 60, "bad parameter name:%s type:%d", arg.buf + 1, rc);
         } else {
             if (snprintf0(*err, 60, "bad argument -> %s", msg) >= 60) {
                 strcat(*err, "...");

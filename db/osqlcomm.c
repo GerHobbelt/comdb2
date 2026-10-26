@@ -77,6 +77,7 @@ extern int gbl_partial_indexes;
 int gbl_toblock_random_deadlock_trans;
 int gbl_toblock_random_verify_error;
 int gbl_selectv_writelock = 0;
+int gbl_test_sc_finalize_pause_ms = 0;
 int gbl_debug_invalid_genid;
 int gbl_partition_sc_reorder = 1;
 
@@ -806,8 +807,6 @@ static uint8_t *osqlcomm_schemachange_type_get(struct schema_change_type *sc,
     return tmp_buf;
 }
 
-extern int gbl_sc_protobuf;
-
 static uint8_t *osqlcomm_packed_schemachange_rpl_type_put(osql_rpl_t *hd, void *packed_sc, size_t sc_len,
                                                           uint8_t *p_buf, uint8_t *p_buf_end)
 {
@@ -820,21 +819,6 @@ static uint8_t *osqlcomm_packed_schemachange_rpl_type_put(osql_rpl_t *hd, void *
     return p_buf;
 }
 
-static uint8_t *osqlcomm_schemachange_rpl_type_put(osql_rpl_t *hd, struct schema_change_type *sc, uint8_t *p_buf,
-                                                   uint8_t *p_buf_end)
-{
-    size_t sc_len = schemachange_packed_size(sc);
-
-    if (p_buf_end < p_buf ||
-        OSQLCOMM_RPL_TYPE_LEN + sc_len > (p_buf_end - p_buf))
-        return NULL;
-
-    p_buf = osqlcomm_rpl_type_put(hd, p_buf, p_buf_end);
-    p_buf = buf_put_schemachange(sc, p_buf, p_buf_end);
-
-    return p_buf;
-}
-
 static uint8_t *osqlcomm_packed_schemachange_uuid_rpl_type_put(osql_uuid_rpl_t *hd, void *packed_sc, size_t sc_len,
                                                                uint8_t *p_buf, uint8_t *p_buf_end)
 {
@@ -843,20 +827,6 @@ static uint8_t *osqlcomm_packed_schemachange_uuid_rpl_type_put(osql_uuid_rpl_t *
 
     p_buf = osqlcomm_uuid_rpl_type_put(hd, p_buf, p_buf_end);
     p_buf = buf_no_net_put(packed_sc, sc_len, p_buf, p_buf_end);
-
-    return p_buf;
-}
-
-static uint8_t *osqlcomm_schemachange_uuid_rpl_type_put(osql_uuid_rpl_t *hd, struct schema_change_type *sc,
-                                                        uint8_t *p_buf, uint8_t *p_buf_end)
-{
-    size_t sc_len = schemachange_packed_size(sc);
-
-    if (p_buf_end < p_buf || OSQLCOMM_UUID_RPL_TYPE_LEN + sc_len > (p_buf_end - p_buf))
-        return NULL;
-
-    p_buf = osqlcomm_uuid_rpl_type_put(hd, p_buf, p_buf_end);
-    p_buf = buf_put_schemachange(sc, p_buf, p_buf_end);
 
     return p_buf;
 }
@@ -7387,7 +7357,10 @@ int osql_process_schemachange(struct schema_change_type *sc, uuid_t uuid)
     sc->finalize = 0;
 
     sc->is_osql = 1;
-    if (sc->db == NULL) {
+    /* only schema changes on existing tables get a db; for the rest (add
+     * table, procedures, triggers, functions, views) tablename is not an
+     * existing table, and a same-named table must not be picked up */
+    if (sc->db == NULL && sc_kind_uses_existing_table(sc->kind)) {
         sc->db = get_dbtable_by_name(sc->tablename);
     }
     sc->tran = NULL;
@@ -7603,6 +7576,12 @@ int osql_finalize_scs(struct ireq *iq, tran_type *trans)
     rc = osql_delete_sc_list(iq->scs_uuid, iq->sc_tran);
     if (rc) {
         error = ERR_SC;
+    }
+
+    if (!error && gbl_test_sc_finalize_pause_ms > 0) {
+        /* test only: leave a window between finalizing and committing */
+        logmsg(LOGMSG_USER, "%s: finalized, pausing %d ms before commit\n", __func__, gbl_test_sc_finalize_pause_ms);
+        poll(NULL, 0, gbl_test_sc_finalize_pause_ms);
     }
 
     return error ? ERR_SC : 0;
@@ -9211,18 +9190,13 @@ netinfo_type *osql_get_netinfo(void)
 int osql_send_schemachange(const char *host, unsigned long long rqid,
                            uuid_t uuid, struct schema_change_type *sc, int type)
 {
-    int sc_protobuf = gbl_sc_protobuf;
     void *sc_packed = NULL;
     size_t packed_len = 0;
 
-    if (sc_protobuf) {
-        int rc = pack_schema_change_protobuf(sc, &sc_packed, &packed_len);
-        if (rc != 0) {
-            logmsg(LOGMSG_ERROR, "%s: failed to pack schema change, rc=%d\n", __func__, rc);
-            return -1;
-        }
-    } else {
-        schemachange_packed_size(sc);
+    int rc = pack_schema_change_protobuf(sc, &sc_packed, &packed_len);
+    if (rc != 0) {
+        logmsg(LOGMSG_ERROR, "%s: failed to pack schema change, rc=%d\n", __func__, rc);
+        return -1;
     }
 
     size_t osql_rpl_size =
@@ -9233,9 +9207,7 @@ int osql_send_schemachange(const char *host, unsigned long long rqid,
     uuidstr_t us;
 
     if (check_master(host)) {
-        if (sc_protobuf) {
-            free(sc_packed);
-        }
+        free(sc_packed);
         return OSQL_SEND_ERROR_WRONGMASTER;
     }
 
@@ -9247,14 +9219,10 @@ int osql_send_schemachange(const char *host, unsigned long long rqid,
 
         hd_uuid.type = OSQL_SCHEMACHANGE;
         comdb2uuidcpy(hd_uuid.uuid, uuid);
-        p_buf = sc_protobuf
-                    ? osqlcomm_packed_schemachange_uuid_rpl_type_put(&hd_uuid, sc_packed, packed_len, p_buf, p_buf_end)
-                    : osqlcomm_schemachange_uuid_rpl_type_put(&hd_uuid, sc, p_buf, p_buf_end);
+        p_buf = osqlcomm_packed_schemachange_uuid_rpl_type_put(&hd_uuid, sc_packed, packed_len, p_buf, p_buf_end);
 
         if (!p_buf) {
-            if (sc_protobuf) {
-                free(sc_packed);
-            }
+            free(sc_packed);
             logmsg(LOGMSG_ERROR, "%s:%s returns NULL\n", __func__, "osqlcomm_schemachange_uuid_rpl_type_put");
             return -1;
         }
@@ -9266,20 +9234,15 @@ int osql_send_schemachange(const char *host, unsigned long long rqid,
         hd.type = OSQL_SCHEMACHANGE;
         hd.sid = rqid;
 
-        p_buf = sc_protobuf ? osqlcomm_packed_schemachange_rpl_type_put(&hd, sc_packed, packed_len, p_buf, p_buf_end)
-                            : osqlcomm_schemachange_rpl_type_put(&hd, sc, p_buf, p_buf_end);
+        p_buf = osqlcomm_packed_schemachange_rpl_type_put(&hd, sc_packed, packed_len, p_buf, p_buf_end);
 
         if (!p_buf) {
-            if (sc_protobuf) {
-                free(sc_packed);
-            }
+            free(sc_packed);
             logmsg(LOGMSG_ERROR, "%s:%s returns NULL\n", __func__, "osqlcomm_schemachange_rpl_type_put");
             return -1;
         }
     }
-    if (sc_protobuf) {
-        free(sc_packed);
-    }
+    free(sc_packed);
 
     if (gbl_enable_osql_logging) {
         logmsg(LOGMSG_DEBUG, "[%llu %s] send OSQL_SCHEMACHANGE %s\n", rqid, comdb2uuidstr(uuid, us), sc->tablename);

@@ -26,6 +26,7 @@
 #include "poll.h"
 #include "flibc.h"
 #include "logmsg.h"
+#include "comdb2_atomic.h"
 #include "comdb2_appsock.h"
 #include <disttxn.h>
 #include "cdb2_constants.h"
@@ -3535,9 +3536,11 @@ int fdb_send_begin(struct sqlclntstate *clnt, fdb_msg_t *msg, fdb_tran_t *trans,
 
     static int counter = 0;
 
-    if (counter % 1000 == 0) {
-        ++counter;
-        logmsg(LOGMSG_ERROR, "SENDING REMTRAN %d!\n", counter);
+    /* trace legacy remtran usage: first call, and every 1000 calls after */
+    int cnt = ATOMIC_ADD32(counter, 1);
+    if (cnt % 1000 == 1) {
+        logmsg(LOGMSG_ERROR, "SENDING REMTRAN %d! db %s sql \"%.256s\"\n", cnt, fdb_dbname_name(trans->fdb),
+               clnt->sql ? clnt->sql : "");
     }
 
     /* clean previous whatever */
@@ -3676,12 +3679,13 @@ int fdb_send_rc(fdb_msg_t *msg, char *tid, int retrc, int errstrlen,
         logmsg(LOGMSG_ERROR,
                "%s: failed sending commit transaction message rc=%d\n",
                __func__, rc);
-        return rc;
-    }
-
-    if (gbl_fdb_track) {
+    } else if (gbl_fdb_track) {
         fdb_msg_print_message(sb, msg, "sending msg");
     }
+
+    /* errstr is borrowed (clnt->osql.xerr.errstr); msg is cleaned by the caller */
+    msg->rc.errstr = NULL;
+    msg->rc.errstrlen = 0;
 
     return rc;
 }

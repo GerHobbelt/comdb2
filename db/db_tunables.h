@@ -86,10 +86,6 @@ REGISTER_TUNABLE("archive_on_init",
                  "at the time of init. (Default: ON)",
                  TUNABLE_BOOLEAN, &gbl_archive_on_init, READONLY, NULL,
                  NULL, NULL, NULL);
-REGISTER_TUNABLE("create_default_consumer_atomically",
-                 "Create default consumers atomically (default on)",
-                 TUNABLE_BOOLEAN, &gbl_create_default_consumer_atomically, 1, NULL,
-                 NULL, NULL, NULL);
 REGISTER_TUNABLE("badwrite_intvl", NULL, TUNABLE_INTEGER,
                  &gbl_test_badwrite_intvl, READONLY, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("bbenv", NULL, TUNABLE_BOOLEAN, &gbl_bbenv,
@@ -286,6 +282,14 @@ REGISTER_TUNABLE("coordinator_block_until_durable", "Coordinator blocks until it
                  TUNABLE_BOOLEAN, &gbl_coordinator_block_until_durable, 0, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("disttxn_random_retry_poll", "Poll up to this many ms on dist-retry.  (Default: 500)", TUNABLE_INTEGER,
                  &gbl_disttxn_random_retry_poll, 0, NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("verify_retry_backoff_ms",
+                 "Wait up to this many ms, off the SQL thread, before re-queueing a verify-failed txn.  0 "
+                 "disables.  (Default: 50)",
+                 TUNABLE_INTEGER, &gbl_verify_retry_backoff_ms, 0, NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("verify_retry_count_before_backoff",
+                 "Re-queue a verify-failed txn straight away for this many replays before verify_retry_backoff_ms "
+                 "applies.  (Default: 3)",
+                 TUNABLE_INTEGER, &gbl_verify_retry_count_before_backoff, 0, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("disttxn_handle_cache", "Enable the disttxn handle-cache.  (Default: on)", TUNABLE_BOOLEAN,
                  &gbl_disttxn_handle_cache, 0, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("disttxn_handle_linger_time", "Time that unused handles persist.  (Default: 60s)", TUNABLE_INTEGER,
@@ -339,6 +343,9 @@ REGISTER_TUNABLE("debug_all_prepare_leak", "Prepare and leak all transactions. (
                  &gbl_all_prepare_leak, 0, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("sleep_before_dispatch", "Sleep before dispatching on master. (Default: 0)", TUNABLE_INTEGER,
                  &gbl_debug_sleep_before_dispatch, EXPERIMENTAL | INTERNAL, NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("snapcur_ovfl_copy_sleep_ms",
+                 "Test only: stall a snapshot read this long while it copies an overflow page. (Default: 0)",
+                 TUNABLE_INTEGER, &gbl_snapcur_ovfl_copy_sleep_ms, EXPERIMENTAL | INTERNAL, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("sleep_in_sqlsession_rc",
                  "Sleep this long holding the checkboard entry lock in osql_chkboard_sqlsession_rc. (Default: 0)",
                  TUNABLE_INTEGER, &gbl_debug_sleep_in_sqlsession_rc, EXPERIMENTAL | INTERNAL, NULL, NULL, NULL, NULL);
@@ -352,6 +359,15 @@ REGISTER_TUNABLE("debug_sleep_on_new_commit_gen",
                  "Sleep this many ms between saving the latest commit lsn and its generation when the generation "
                  "changes. Holds the log lock, so all log writes stall for the delay. (Default: 0)",
                  TUNABLE_INTEGER, &gbl_debug_sleep_on_new_commit_gen, EXPERIMENTAL | INTERNAL, NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("debug_sleep_before_committed_lsn",
+                 "The next commit sleeps this many ms between writing its commit record and saving it as the "
+                 "election lsn, then resets to 0. (Default: 0)",
+                 TUNABLE_INTEGER, &gbl_debug_sleep_before_committed_lsn, EXPERIMENTAL | INTERNAL, NULL, NULL, NULL,
+                 NULL);
+REGISTER_TUNABLE("debug_sleep_before_sc_redo_add",
+                 "The next logical commit on a table under logical live schema change sleeps this many ms between "
+                 "writing its logical commit record and adding it to the sc redo list, then resets to 0. (Default: 0)",
+                 TUNABLE_INTEGER, &gbl_debug_sleep_before_sc_redo_add, EXPERIMENTAL | INTERNAL, NULL, NULL, NULL, NULL);
 #ifdef COMDB2_TEST
 REGISTER_TUNABLE(
     "debug_sleep_in_rollout",
@@ -1431,6 +1447,10 @@ REGISTER_TUNABLE("debug.invalid_genid",
                  "Deliberately introduce an invalid genid, FOR TESTING PURPOSE (Default: off)",
                  TUNABLE_BOOLEAN, &gbl_debug_invalid_genid,
                  NOARG | EXPERIMENTAL | INTERNAL, NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("debug.fail_verify_requeue",
+                 "Fail every verify-retry re-queue as if the queue were full, FOR TESTING PURPOSE (Default: off)",
+                 TUNABLE_BOOLEAN, &gbl_debug_fail_verify_requeue, NOARG | EXPERIMENTAL | INTERNAL, NULL, NULL, NULL,
+                 NULL);
 REGISTER_TUNABLE(
     "query_plan_percentage",
     "Alarm if the average cost per row of current query plan is n percent above the cost for different query plan."
@@ -1727,6 +1747,14 @@ REGISTER_TUNABLE("queuedb_file_interval",
                  "Check on this interval each queuedb against its configured "
                  "maximum file size. (Default: 60000ms)", TUNABLE_INTEGER,
                  &gbl_queuedb_file_interval, READONLY, NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("debug_elect_lose_round",
+                 "Fail this node's next election round once another node is master (at most 30 seconds), "
+                 "as a timeout would.  (Default: off)",
+                 TUNABLE_BOOLEAN, &gbl_debug_elect_lose_round, EXPERIMENTAL | INTERNAL, NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("debug_unsanctioned_elect",
+                 "Let this node hold elections even if it is not sanctioned, so tests can check that its votes are "
+                 "dropped.  (Default: off)",
+                 TUNABLE_BOOLEAN, &gbl_debug_unsanctioned_elect, EXPERIMENTAL | INTERNAL, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("random_election_timeout",
                  "Use a random timeout in election.  (Default: on)",
                  TUNABLE_BOOLEAN, &gbl_rand_elect_timeout,
@@ -1821,6 +1849,31 @@ REGISTER_TUNABLE("client_heartbeat_ms",
                  "(Default: 100)",
                  TUNABLE_INTEGER, &gbl_client_heartbeat_ms,
                  EXPERIMENTAL | INTERNAL, NULL, NULL, NULL, NULL);
+
+REGISTER_TUNABLE("debug_sleep_in_cursor_move", "Sleep N ms on each cursor move (testing only).  (Default: 0)",
+                 TUNABLE_INTEGER, &gbl_debug_sleep_in_cursor_move, EXPERIMENTAL | INTERNAL, NULL, NULL, NULL, NULL);
+
+REGISTER_TUNABLE("pagelock_release_interval_ms",
+                 "Minimum interval between page-lock-only releases while a lock waiter persists.  (Default: 100ms)",
+                 TUNABLE_INTEGER, &gbl_pagelock_release_interval_ms, 0, NULL, NULL, NULL, NULL);
+
+REGISTER_TUNABLE("pagelock_release_max_wait_ms",
+                 "How long a lock waiter may stay parked before we fall back to a full lock release (letting a "
+                 "schema change proceed).  0 disables the fallback.  (Default: 60000ms)",
+                 TUNABLE_INTEGER, &gbl_pagelock_release_max_wait_ms, 0, NULL, NULL, NULL, NULL);
+
+REGISTER_TUNABLE("debug_pagelock_release_trace", "Trace page-lock release pacing decisions.  (Default: 0)",
+                 TUNABLE_BOOLEAN, &gbl_debug_pagelock_release_trace, EXPERIMENTAL | INTERNAL, NULL, NULL, NULL, NULL);
+
+REGISTER_TUNABLE("recover_deadlock_sync_dta",
+                 "Sync index/data cursors before lock release in recover_deadlock.  (Default: 1)", TUNABLE_BOOLEAN,
+                 &gbl_recover_deadlock_sync_dta, 0, NULL, NULL, NULL, NULL);
+
+REGISTER_TUNABLE("debug_recover_deadlock_skip_sync_dta",
+                 "Test only: with recover_deadlock_sync_dta on, still release non-SI locks but skip the "
+                 "index/data cursor sync, to reproduce the 'Dta lookup lost the race' bug.  (Default: 0)",
+                 TUNABLE_BOOLEAN, &gbl_debug_recover_deadlock_skip_sync_dta, EXPERIMENTAL | INTERNAL, NULL, NULL, NULL,
+                 NULL);
 
 REGISTER_TUNABLE("rep_release_wait_ms",
                  "Release sql-locks if rep-thd is blocked for this many ms."
@@ -2263,6 +2316,10 @@ REGISTER_TUNABLE("memp_dump_cache_threshold",
                  TUNABLE_INTEGER, &gbl_memp_dump_cache_threshold, 0, NULL, NULL,
                  NULL, NULL);
 
+REGISTER_TUNABLE("snapcur_early_lock_release",
+                 "Snapshot cursors release each page lock as soon as the page is copied. Off is for debugging only: "
+                 "long-running snapshot readers can then stall page allocation. (Default: on)",
+                 TUNABLE_BOOLEAN, &gbl_snapcur_early_lock_release, READONLY, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("snapshot_serial_verify_retry",
                  "Automatic retries on verify errors for clients that haven't "
                  "read results.  (Default: on)",
@@ -2488,6 +2545,10 @@ REGISTER_TUNABLE("replicant_retry_on_not_durable", "Replicant retries non-durabl
 REGISTER_TUNABLE("debug_force_non_durable", "Debug tunable which makes all commits not durable.  (Default: off)",
                  TUNABLE_BOOLEAN, &gbl_debug_force_non_durable, EXPERIMENTAL | INTERNAL, NULL, NULL, NULL, NULL);
 
+REGISTER_TUNABLE("not_durable_retries",
+                 "Have a node retry a non-durable transaction this many times before giving up.  (Default: 100)",
+                 TUNABLE_INTEGER, &gbl_not_durable_retries, 0, NULL, NULL, NULL, NULL);
+
 REGISTER_TUNABLE("hide_non_durable_rcode", "Hide non-durable rcode from clients.  (Default: on)", TUNABLE_BOOLEAN,
                  &gbl_ignore_final_non_durable_retry, 0, NULL, NULL, NULL, NULL);
 
@@ -2636,8 +2697,6 @@ REGISTER_TUNABLE("wal_osync", "Open WAL files using the O_SYNC flag (Default: of
                  NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("sc_headroom", "Minimum percent of free disk space required during schema change. (Default: 10)",
                  TUNABLE_INTEGER, &gbl_sc_headroom, INTERNAL | SIGNED, NULL, NULL, NULL, NULL);
-REGISTER_TUNABLE("sc_protobuf", "Enable protobuf schema change object (Default: on)", TUNABLE_BOOLEAN, &gbl_sc_protobuf,
-                 0, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("sc_current_version", "Current schema-change version (Default: " STR(SC_VERSION) ")", TUNABLE_INTEGER,
                  &gbl_sc_current_version, 0, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("fdb_incoherence_percentage", "Generate random incoherent errors in remsql", TUNABLE_INTEGER,
@@ -2714,6 +2773,19 @@ REGISTER_TUNABLE("debug_retro_resume_fail_shard",
                  "Test only: fail reopening a shard while resuming a retroactively time partitioning, to exercise the "
                  "schema change unwind (Default: OFF)",
                  TUNABLE_BOOLEAN, &gbl_debug_retro_resume_fail_shard, EXPERIMENTAL | INTERNAL, NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("debug_skip_sc_list_delete_on_abort",
+                 "Test only: leave the sc list in llmeta when aborting a failed schema change, as if the master "
+                 "crashed before removing it (Default: OFF)",
+                 TUNABLE_BOOLEAN, &gbl_debug_skip_sc_list_delete_on_abort, EXPERIMENTAL | INTERNAL, NULL, NULL, NULL,
+                 NULL);
+REGISTER_TUNABLE("test_sc_abort_before_downgrade_ms",
+                 "Test only: when downgrading, wait this long after the schema change stopped so that it finishes "
+                 "aborting before the node goes read-only (Default: 0)",
+                 TUNABLE_INTEGER, &gbl_test_sc_abort_before_downgrade_ms, EXPERIMENTAL | INTERNAL, NULL, NULL, NULL,
+                 NULL);
+REGISTER_TUNABLE("test_sc_finalize_pause_ms",
+                 "Test only: pause this long between finalizing schema changes and committing them (Default: 0)",
+                 TUNABLE_INTEGER, &gbl_test_sc_finalize_pause_ms, EXPERIMENTAL | INTERNAL, NULL, NULL, NULL, NULL);
 
 REGISTER_TUNABLE("dohsql_joins", "Enable to support joins in parallel sql execution (default: on)", TUNABLE_BOOLEAN,
                  &gbl_dohsql_joins, 0, NULL, NULL, NULL, NULL);

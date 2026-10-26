@@ -138,6 +138,7 @@ extern int get_schema_change_in_progress(const char *func, int line);
 int gbl_debug_children_lock = 0;
 int gbl_queuedb_genid_filename = 1;
 int gbl_queuedb_file_threshold = 0;
+int gbl_test_sc_abort_before_downgrade_ms = 0;
 int gbl_queuedb_file_interval = 60000;
 static const char NEW_PREFIX[] = "new.";
 
@@ -2353,6 +2354,15 @@ void pstack_self(void)
     unset_running_pstack();
 }
 
+/* Only sanctioned nodes vote; with no sanctioned list no one does */
+static int rep_can_vote(DB_ENV *dbenv, const char *host)
+{
+    bdb_state_type *bdb_state = dbenv->app_private;
+    if (!bdb_state || !bdb_state->repinfo || !bdb_state->repinfo->netinfo)
+        return 1;
+    return net_is_sanctioned(bdb_state->repinfo->netinfo, host);
+}
+
 static void panic_func(DB_ENV *dbenv, int errval)
 {
     bdb_state_type *bdb_state = dbenv->app_private;
@@ -2533,6 +2543,7 @@ static DB_ENV *dbenv_open(bdb_state_type *bdb_state)
     }
 
     dbenv->set_log_trigger(dbenv, log_trigger_btree_trigger, log_trigger_callback);
+    dbenv->set_rep_can_vote(dbenv, rep_can_vote);
 
 #ifdef BDB_VERB_REPLICATION_DEFAULT
     /* turn on verbose replication by default, so I can see what's happening
@@ -5327,6 +5338,8 @@ static int bdb_upgrade_int(bdb_state_type *bdb_state, uint32_t newgen,
         logmsg(LOGMSG_ERROR, "rep_start failed rc %d\n", rc);
         return 1;
     } else {
+        /* bdb_upgrade zeroed our seqnum: any ack would make its node coherent */
+        bdb_set_seqnum(bdb_state);
         /* special case upgrade codepath to get this set faster */
         set_repinfo_master_host(bdb_state, bdb_state->repinfo->myhost, __func__,
                                 __LINE__);
@@ -5430,6 +5443,13 @@ static int bdb_upgrade_downgrade_reopen_wrap(bdb_state_type *bdb_state, int op,
 
     if (op != UPGRADE) {
         wait_for_sc_to_stop("downgrade", __func__, __LINE__);
+        if (gbl_test_sc_abort_before_downgrade_ms > 0) {
+            /* test only: let the stopped schema change finish aborting while
+             * we can still write, before going read-only */
+            logmsg(LOGMSG_USER, "%s: waiting %d ms before downgrading\n", __func__,
+                   gbl_test_sc_abort_before_downgrade_ms);
+            poll(NULL, 0, gbl_test_sc_abort_before_downgrade_ms);
+        }
         bdb_set_read_only(bdb_state);
     }
 
@@ -9040,4 +9060,16 @@ int bdb_debug_log(bdb_state_type *bdb_state, tran_type *trans, int inop)
     op.size = sizeof(int);
     op.data = &endianized;
     return bdb_state->dbenv->debug_log(bdb_state->dbenv, tid, &op, NULL, NULL);
+}
+
+int bdb_debug_log_data(bdb_state_type *bdb_state, tran_type *trans, int inop, void *data, int len)
+{
+    DB_TXN *tid = trans ? trans->tid : NULL;
+    int endianized = htonl(inop);
+    DBT op = {0}, dta = {0};
+    op.size = sizeof(int);
+    op.data = &endianized;
+    dta.size = len;
+    dta.data = data;
+    return bdb_state->dbenv->debug_log(bdb_state->dbenv, tid, &op, NULL, &dta);
 }
