@@ -418,7 +418,8 @@ static int get_col_type(struct sqlclntstate *clnt, sqlite3_stmt *stmt, int col,
         }
     } else if (stmt) {
         type = get_sqlite3_column_type(clnt, stmt, col, 0);
-        if ((check_protocol_version && appdata->protocol_version == NEWSQL_PROTOCOL_COMPAT /* fastsql */) ||
+        if ((check_protocol_version && appdata->protocol_version == NEWSQL_PROTOCOL_COMPAT /* fastsql */ &&
+             gbl_surprise) ||
             type == SQLITE_NULL) {
             type = typestr_to_type(sqlite3_column_decltype(stmt, col));
         }
@@ -581,14 +582,6 @@ int newsql_columns_fdb_push(struct sqlclntstate *clnt, cdb2_hndl_tp *hndl,
     resp.n_value = ncols;
     resp.value = value;
     return newsql_response(clnt, &resp, 0);
-}
-
-static int newsql_debug(struct sqlclntstate *c, char *info)
-{
-    CDB2SQLRESPONSE r = CDB2__SQLRESPONSE__INIT;
-    r.response_type = RESPONSE_TYPE__SP_DEBUG;
-    r.info_string = info;
-    return newsql_response_int(c, &r, RESPONSE_HEADER__SQL_RESPONSE_TRACE, 1);
 }
 
 static int newsql_error(struct sqlclntstate *c, char *r, int e)
@@ -1159,7 +1152,6 @@ static int newsql_write_response(struct sqlclntstate *c, int t, void *a, int i)
     case RESPONSE_COLUMNS_STR: return newsql_columns_str(c, a, i);
     case RESPONSE_COLUMNS_FDB_PUSH:
         return newsql_columns_fdb_push(c, a, i);
-    case RESPONSE_DEBUG: return newsql_debug(c, a);
     case RESPONSE_ERROR: return newsql_error(c, a, i);
     case RESPONSE_ERROR_ACCESS: return newsql_error(c, a, CDB2__ERROR_CODE__ACCESS);
     case RESPONSE_ERROR_APPSOCK_LIMIT: return newsql_error(c, a, CDB2__ERROR_CODE__APPSOCK_LIMIT);
@@ -1199,38 +1191,11 @@ static int newsql_ping_pong(struct sqlclntstate *clnt)
     return appdata->ping_pong(clnt); /* newsql_ping_pong_evbuffer */
 }
 
-static int newsql_sp_cmd(struct sqlclntstate *clnt, void *cmd, size_t sz)
-{
-    struct newsqlheader hdr = {0};
-    if (read_response(clnt, RESPONSE_BYTES, &hdr, sizeof(hdr)) != 1) {
-        return -1;
-    }
-    if (ntohl(hdr.type) != CDB2_REQUEST_TYPE__CDB2QUERY) {
-        return -2;
-    }
-    int len = ntohl(hdr.length);
-    if (len > sz) {
-        return -3;
-    }
-    uint8_t buf[len];
-    if (read_response(clnt, RESPONSE_BYTES, buf, len) != 1) {
-        return -4;
-    }
-    CDB2QUERY *query = cdb2__query__unpack(NULL, len, buf);
-    if (!query) {
-        return -5;
-    }
-    strncpy0(cmd, query->spcmd, sz);
-    cdb2__query__free_unpacked(query, NULL);
-    return 0;
-}
-
 static int newsql_read_response(struct sqlclntstate *c, int t, void *r, int e)
 {
     struct newsql_appdata *appdata = c->appdata;
     switch (t) {
     case RESPONSE_PING_PONG: return newsql_ping_pong(c);
-    case RESPONSE_SP_CMD: return newsql_sp_cmd(c, r, e);
     case RESPONSE_BYTES: return appdata->read(c, r, e, 1);
     default: abort();
     }
@@ -1995,14 +1960,6 @@ int process_set_commands(struct sqlclntstate *clnt, CDB2SQLQUERY *sql_query)
                 sqlstr += 11;
                 sqlstr = skipws(sqlstr);
                 bdb_osql_trak(sqlstr, &clnt->bdb_osql_trak);
-            } else if (strncasecmp(sqlstr, "spdebug", 7) == 0) {
-                sqlstr += 7;
-                sqlstr = skipws(sqlstr);
-                if (strncasecmp(sqlstr, "off", 3) == 0) {
-                    clnt->want_stored_procedure_debug = 0;
-                } else {
-                    clnt->want_stored_procedure_debug = 1;
-                }
             } else if (strncasecmp(sqlstr, "HASQL", 5) == 0) {
                 sqlstr += 5;
                 sqlstr = skipws(sqlstr);
@@ -2172,47 +2129,72 @@ int process_set_commands(struct sqlclntstate *clnt, CDB2SQLQUERY *sql_query)
             } else if (strncasecmp(sqlstr, "PARTITION NUMDBS ", 17) == 0) {
                 sqlstr += 17;
                 int numdbs = strtol(sqlstr, &endp, 10);
-                if (endp != sqlstr && numdbs > 0)
+                if (endp != sqlstr && numdbs > 0 && numdbs <= 4096)
                     clnt->remsql_set.numdbs = numdbs;
-                else
+                else {
                     logmsg(LOGMSG_ERROR,
                            "Error: bad value for remsql_set.numdbs %s\n", sqlstr);
+                    snprintf(err, sizeof(err), "bad value for PARTITION NUMDBS");
+                    rc = ii + 1;
+                }
                 if (gbl_gen_shard_verbose) {
                     logmsg(LOGMSG_USER, "setting clnt->remsql_set.numdbs to %d\n",
                        clnt->remsql_set.numdbs);
                 }
             } else if (strncasecmp(sqlstr, "PARTITION DBS ", 14) == 0) {
                 clnt->remsql_set.dbnames = (char**)malloc(sizeof(char*) * clnt->remsql_set.numdbs);
-                rc = partition_extract_string_params(&sqlstr[14], clnt->remsql_set.dbnames, clnt->remsql_set.numdbs, __func__);
-                if (rc) {
-                    snprintf(err, sizeof(err), "failed to extract dbnames");
+                if (!clnt->remsql_set.dbnames) {
+                    snprintf(err, sizeof(err), "out of memory for dbnames");
                     rc = ii + 1;
+                } else {
+                    rc = partition_extract_string_params(&sqlstr[14], clnt->remsql_set.dbnames, clnt->remsql_set.numdbs,
+                                                         __func__);
+                    if (rc) {
+                        snprintf(err, sizeof(err), "failed to extract dbnames");
+                        rc = ii + 1;
+                    }
                 }
             } else if (strncasecmp(sqlstr, "PARTITION NUMCOLS ", 18) == 0) {
                 sqlstr += 18;
                 int numcols = strtol(sqlstr, &endp, 10);
-                if (endp != sqlstr && numcols > 0)
+                if (endp != sqlstr && numcols >= 0 && numcols <= 4096)
                     clnt->remsql_set.numcols = numcols;
-                else
+                else {
                     logmsg(LOGMSG_ERROR,
                            "Error: bad value for remsql_set.numcols %s\n", sqlstr);
+                    snprintf(err, sizeof(err), "bad value for PARTITION NUMCOLS");
+                    rc = ii + 1;
+                }
                 if (gbl_gen_shard_verbose) {
                     logmsg(LOGMSG_USER, "setting clnt->remsql_set.numcols to %d\n",
                        clnt->remsql_set.numcols);
                 }
              } else if (strncasecmp(sqlstr, "PARTITION COLS ", 15) == 0) {
-                clnt->remsql_set.columns = (char**)malloc(sizeof(char*) * clnt->remsql_set.numcols);
-                rc = partition_extract_string_params(&sqlstr[15], clnt->remsql_set.columns, clnt->remsql_set.numcols, __func__);
-                if (rc) {
-                    snprintf(err, sizeof(err), "failed to extract columns");
-                    rc = ii + 1;
-                }
+                 if (clnt->remsql_set.numcols == 0) {
+                     /* DROP sends numcols=0; no columns to extract */
+                 } else if (!(clnt->remsql_set.columns = (char **)malloc(sizeof(char *) * clnt->remsql_set.numcols))) {
+                     snprintf(err, sizeof(err), "out of memory for columns");
+                     rc = ii + 1;
+                 } else {
+                     rc = partition_extract_string_params(&sqlstr[15], clnt->remsql_set.columns,
+                                                          clnt->remsql_set.numcols, __func__);
+                     if (rc) {
+                         snprintf(err, sizeof(err), "failed to extract columns");
+                         rc = ii + 1;
+                     }
+                 }
             } else if (strncasecmp(sqlstr, "PARTITION SHARDS ", 17) == 0) {
                 clnt->remsql_set.shardnames = (char**)malloc(sizeof(char*) * clnt->remsql_set.numdbs);
-                rc = partition_extract_string_params(&sqlstr[17], clnt->remsql_set.shardnames, clnt->remsql_set.numdbs, __func__);
-                if (rc) {
-                    snprintf(err, sizeof(err), "failed to extract columns");
+                if (!clnt->remsql_set.shardnames) {
+                    snprintf(err, sizeof(err), "out of memory for shardnames");
                     rc = ii + 1;
+                } else {
+                    rc = partition_extract_string_params(&sqlstr[17], clnt->remsql_set.shardnames,
+                                                         clnt->remsql_set.numdbs, __func__);
+                    if (rc) {
+                        snprintf(err, sizeof(err), "failed to extract shardnames");
+                        rc = ii + 1;
+                    }
                 }
             } else if (strncasecmp(sqlstr, "remsql_", 7) == 0) {
                 sqlstr += 7;
@@ -2682,8 +2664,6 @@ static const char *response_type_str(int type) {
             return "COMDB2_INFO";
         case RESPONSE_TYPE__SP_TRACE:
             return "SP_TRACE";
-        case RESPONSE_TYPE__SP_DEBUG:
-            return "SP_DEBUG";
         case RESPONSE_TYPE__SQL_ROW:
             return "SQL_ROW";
         default:

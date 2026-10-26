@@ -1257,7 +1257,8 @@ static void sql_statement_done(struct sql_thread *thd, struct reqlogger *logger,
     h->when = thd->stime;
     h->txnid = clnt->osql.rqid;
 
-    time_metric_add(thedb->service_time, h->cost.time);
+    if (!can_consume(clnt))
+        time_metric_add(thedb->service_time, h->cost.time);
     clnt->last_cost = (int64_t) h->cost.cost;
 
     /* request logging framework takes care of logging long sql requests */
@@ -1343,7 +1344,8 @@ static void sql_statement_done(struct sql_thread *thd, struct reqlogger *logger,
 
     if (clnt->rawnodestats) {
         clnt->rawnodestats->sql_steps += get_sql_steps(thd);
-        time_metric_add(clnt->rawnodestats->svc_time, h->cost.time);
+        if (!can_consume(clnt))
+            time_metric_add(clnt->rawnodestats->svc_time, h->cost.time);
         if (have_fingerprint)
             add_fingerprint_to_rawstats(clnt->rawnodestats, fingerprint, cost,
                                         rows, time);
@@ -4845,6 +4847,7 @@ void sqlengine_work_appsock(struct sqlthdstate *thd, struct sqlclntstate *clnt)
     thr_set_user("appsock", (intptr_t)clnt->appsock_id);
 
     clnt->added_to_hist = clnt->isselect = 0;
+    clnt->was_consumer = 0;
     clnt_change_state(clnt, CONNECTION_RUNNING);
     clnt->osql.timings.query_dispatched = osql_log_time();
     clnt->deque_timeus = comdb2_time_epochus();
@@ -5499,7 +5502,6 @@ void reset_clnt(struct sqlclntstate *clnt, int initial)
     }
     clnt->saved_rc = 0;
     clnt->sqlite_errstr = NULL;
-    clnt->want_stored_procedure_debug = 0;
     clnt->want_stored_procedure_trace = 0;
     clnt->verifyretry_off = 0;
     clnt->is_expert = 0;
@@ -5507,6 +5509,7 @@ void reset_clnt(struct sqlclntstate *clnt, int initial)
 
     /* Reset the version, we have to set it for every run */
     clnt->spname[0] = 0;
+    clnt->was_consumer = 0;
     clnt->spversion.version_num = 0;
     free(clnt->spversion.version_str);
     clnt->spversion.version_str = NULL;
@@ -6563,7 +6566,7 @@ void comdb2_set_sqlite_vdbe_dtprec(Vdbe *p)
 void run_internal_sql(char *sql)
 {
     struct sqlclntstate clnt;
-    start_internal_sql_clnt(&clnt);
+    start_internal_sql_clnt(&clnt, 0);
     clnt.sql = skipws(sql);
     int rc = dispatch_sql_query(&clnt);
     if (rc || clnt.query_rc || clnt.saved_errstr) {
@@ -6989,7 +6992,7 @@ void *internal_get_identity(struct sqlclntstate *clnt)
     return NULL;
 }
 
-void start_internal_sql_clnt(struct sqlclntstate *clnt)
+void start_internal_sql_clnt(struct sqlclntstate *clnt, int bypass_auth)
 {
     reset_clnt(clnt, 1);
     plugin_set_callbacks(clnt, internal);
@@ -6998,6 +7001,7 @@ void start_internal_sql_clnt(struct sqlclntstate *clnt)
     clnt->argv0 = strdup("comdb2.tsk");
     clnt->origin = gbl_myhostname;
     clnt->conninfo.pid = gbl_mypid;
+    clnt->current_user.bypass_auth = bypass_auth;
 }
 
 int run_internal_sql_clnt(struct sqlclntstate *clnt, char *sql)
@@ -7017,10 +7021,10 @@ int run_internal_sql_clnt(struct sqlclntstate *clnt, char *sql)
     return rc;
 }
 
-static inline void init_internal_sql_clnt(struct sqlclntstate *clnt, struct schema_mem *sm) 
+static inline void init_internal_sql_clnt(struct sqlclntstate *clnt, struct schema_mem *sm)
 {
-    start_internal_sql_clnt(clnt);
-    
+    start_internal_sql_clnt(clnt, 0);
+
     if (sm) {
         clnt->verify_indexes = 1;
         clnt->schema_mems = (void *)sm;

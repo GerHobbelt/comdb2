@@ -53,6 +53,7 @@ extern int gbl_waitalive_iterations;
 extern int gbl_allow_anon_id_for_spmux;
 extern int gbl_allow_lua_print;
 extern int gbl_allow_pragma;
+extern int gbl_allow_shard_truncate;
 extern int gbl_archive_on_init;
 extern int gbl_berkdb_epochms_repts;
 extern int gbl_pmux_route_enabled;
@@ -133,6 +134,7 @@ extern int gbl_master_swing_osql_verbose;
 extern int gbl_master_swing_sock_restart_sleep;
 extern int gbl_max_key_size_new;
 extern int gbl_max_lua_instructions;
+extern int gbl_max_lua_source_len;
 extern int gbl_max_sqlcache;
 extern int __gbl_max_mpalloc_sleeptime;
 extern int gbl_mem_nice;
@@ -169,6 +171,7 @@ extern int gbl_sqlite_use_temptable_for_rowset;
 extern int gbl_allow_bplog_restarts;
 extern int gbl_sqlite_stat4_scan;
 extern int gbl_test_blob_race;
+extern int gbl_test_trigger_deadlock;
 extern int gbl_llmeta_deadlock_poll;
 extern int gbl_test_scindex_deadlock;
 extern int gbl_test_sc_resume_race;
@@ -374,7 +377,7 @@ extern size_t gbl_lk_parts;
 extern size_t gbl_lkr_hash;
 extern size_t gbl_lkr_parts;
 
-extern uint8_t _non_dedicated_subnet;
+extern int _non_dedicated_subnet;
 
 extern char *gbl_crypto;
 extern char *gbl_spfile_name;
@@ -519,7 +522,6 @@ extern int gbl_tranlog_maxpoll;
 
 /* Physical replication */
 extern int gbl_blocking_physrep;
-extern int gbl_physrep_check_minlog_freq_sec;
 extern int gbl_physrep_debug;
 extern int gbl_physrep_exit_on_invalid_logstream;
 extern int gbl_physrep_fanout;
@@ -537,6 +539,7 @@ extern int gbl_physrep_slow_replicant_check_freq_sec;
 extern int gbl_physrep_max_candidates;
 extern int gbl_physrep_reconnect_penalty;
 extern int gbl_physrep_reconnect_interval;
+extern int gbl_physrep_find_new_repl_db_timeout;
 extern int gbl_physrep_shuffle_host_list;
 extern int gbl_physrep_ignore_queues;
 extern int gbl_physrep_max_rollback;

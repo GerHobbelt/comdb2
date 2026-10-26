@@ -170,6 +170,7 @@ int gbl_allow_lua_print = 0;
 int gbl_lua_prepare_max_retries = 0;
 int gbl_lua_prepare_retry_sleep = 200;
 int gbl_allow_pragma = 0;
+int gbl_allow_shard_truncate = 0;
 int gbl_master_changed_oldfiles = 0;
 int gbl_recovery_timestamp = 0;
 int gbl_recovery_lsn_file = 0;
@@ -236,13 +237,18 @@ int gbl_uses_password;
 int gbl_unauth_tag_access = 0;
 int64_t gbl_num_auth_allowed = 0;
 int64_t gbl_num_auth_denied = 0;
-int gbl_allow_old_authn = 0;
+int gbl_allow_old_authn = 1;
 int gbl_uses_externalauth = 0;
+int gbl_vtab_externalauth = 1;
+int gbl_vtab_externalauth_strict = 0;
+#ifdef COMDB2_TEST
 int gbl_uses_simpleauth = 0;
+#endif
 int gbl_uses_externalauth_connect = 0;
 int gbl_externalauth_warn = 0;
 int gbl_consumer_auth_warnonly = 1;
 int gbl_admin_bypass_externalauth = 0;
+int gbl_passwords_with_externalauth = 0;
 int gbl_identity_cache_max = 500;
 int gbl_authorization_cache_max = 2000;
 int gbl_authentication_cache_ageout = 900;
@@ -414,6 +420,7 @@ char *gbl_spfile_name = NULL;
 char *gbl_user_vers_spfile_name = NULL;
 char *gbl_timepart_file_name = NULL;
 int gbl_max_lua_instructions = 10000;
+int gbl_max_lua_source_len = 1 * 1024 * 1024;
 int gbl_check_wrong_cmd = 1;
 int gbl_updategenids = 0;
 int gbl_chkpoint_alarm_time = 60;
@@ -480,6 +487,7 @@ int gbl_osql_verify_ext_chk = 1;
 
 int gbl_test_badwrite_intvl = 0;
 int gbl_test_blob_race = 0;
+int gbl_test_trigger_deadlock = 0;
 int gbl_skip_ratio_trace = 0;
 
 int gbl_throttle_sql_overload_dump_sec = 5;
