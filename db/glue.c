@@ -154,6 +154,8 @@ extern int gbl_lost_master_time;
 extern int gbl_use_fastseed_for_comdb2_seqno;
 extern int gbl_debug_omit_idx_write;
 extern int gbl_debug_omit_blob_write;
+extern int gbl_debug_ix_addk_nomaster;
+extern int gbl_debug_ix_addk_nomaster_skip;
 
 extern int gbl_import_mode;
 extern int bulk_import_tmpdb_should_ignore_table(const char *table);
@@ -1075,6 +1077,18 @@ int ix_addk(struct ireq *iq, void *trans, void *key, int ixnum,
 {
     if (gbl_debug_omit_idx_write) {
         return 0;
+    }
+    /* Simulate a master swing: after letting gbl_debug_ix_addk_nomaster_skip
+     * key adds through, the next gbl_debug_ix_addk_nomaster key adds fail as
+     * if we had been downgraded mid-transaction. */
+    if (gbl_debug_ix_addk_nomaster > 0) {
+        if (gbl_debug_ix_addk_nomaster_skip > 0 && ATOMIC_ADD32(gbl_debug_ix_addk_nomaster_skip, -1) >= 0) {
+            /* not yet */
+        } else if (ATOMIC_ADD32(gbl_debug_ix_addk_nomaster, -1) >= 0) {
+            logmsg(LOGMSG_USER, "%s: returning ERR_NOMASTER for table '%s' ix %d\n", __func__, iq->usedb->tablename,
+                   ixnum);
+            return ERR_NOMASTER;
+        }
     }
     int rc;
     ACCUMULATE_TIMING(CHR_IXADDK,
@@ -4366,22 +4380,6 @@ void backend_cleanup(struct dbenv *dbenv)
     }
 }
 
-void backend_get_cachestats(struct dbenv *dbenv, int *cachekb, int *hits,
-                            int *misses)
-{
-    if (dbenv->bdb_env == NULL)
-        return;
-
-    uint64_t h, m;
-
-    bdb_get_cache_stats(dbenv->bdb_env, &h, &m, NULL, NULL, NULL, NULL);
-
-    *cachekb = dbenv->cacheszkb;
-    /* lossy */
-    *hits = (int)h;
-    *misses = (int)m;
-}
-
 void backend_get_iostats(int *n_reads, int *l_reads, int *n_writes,
                          int *l_writes)
 {
@@ -4391,7 +4389,8 @@ void backend_get_iostats(int *n_reads, int *l_reads, int *n_writes,
 void backend_stat(struct dbenv *dbenv)
 {
     double f;
-    uint64_t hits, misses, reads, writes, thits, tmisses;
+    uint64_t thits = 0, tmisses = 0;
+    int64_t hits = 0, misses = 0, reads = 0, writes = 0;
     char *who = dbenv->master;
     int delay, delaymax;
     if (dbenv->bdb_env == NULL)
@@ -4406,16 +4405,16 @@ void backend_stat(struct dbenv *dbenv)
     else
         logmsg(LOGMSG_USER, "I AM NOT MASTER.  MASTER IS %s\n", who);
     backend_sync_stat(dbenv);
-    bdb_get_cache_stats(dbenv->bdb_env, &hits, &misses, &reads, &writes, &thits,
-                        &tmisses);
+    bdb_get_bpool_counters(dbenv->bdb_env, &hits, &misses, NULL, NULL, &reads, &writes, NULL);
+    bdb_get_temp_cache_stats(dbenv->bdb_env, &thits, &tmisses);
     if (!bdb_am_i_coherent(dbenv->bdb_env))
         logmsg(LOGMSG_USER, "!!! I AM NOT COHERENT !!!\n");
     f = dbenv->cacheszkb / 1024.0;
     logmsg(LOGMSG_USER, "cachesize %.3f mb\n", f);
-    logmsg(LOGMSG_USER, "hits        %" PRIu64 "\n", hits);
-    logmsg(LOGMSG_USER, "misses      %" PRIu64 "\n", misses);
-    logmsg(LOGMSG_USER, "page reads  %" PRIu64 "\n", reads);
-    logmsg(LOGMSG_USER, "page writes %" PRIu64 "\n", writes);
+    logmsg(LOGMSG_USER, "hits        %" PRId64 "\n", hits);
+    logmsg(LOGMSG_USER, "misses      %" PRId64 "\n", misses);
+    logmsg(LOGMSG_USER, "page reads  %" PRId64 "\n", reads);
+    logmsg(LOGMSG_USER, "page writes %" PRId64 "\n", writes);
     if ((hits + misses) == 0)
         f = 100.0;
     else

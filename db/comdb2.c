@@ -180,6 +180,7 @@ int gbl_trigger_timepart = 0;
 int gbl_extended_sql_debug_trace = 0;
 int gbl_perform_full_clean_exit = 1;
 int gbl_abort_on_dangling_stringrefs = 0;
+int gbl_abort_on_stalled_exit = 1;
 struct ruleset *gbl_ruleset = NULL;
 
 void myctrace(const char *c) { ctrace("%s", c); }
@@ -369,7 +370,10 @@ static int gbl_db_is_exiting = 0; /* Indicates this process is exiting */
 
 int gbl_debug_omit_dta_write;
 int gbl_debug_omit_idx_write;
+int gbl_debug_ix_addk_nomaster;
+int gbl_debug_ix_addk_nomaster_skip;
 int gbl_debug_omit_blob_write;
+int gbl_debug_pack_fail_size;
 int gbl_debug_omit_zap_on_rebuild = 0;
 int gbl_debug_txn_sleep = 0;
 int gbl_debug_skip_constraintscheck_on_insert;
@@ -477,6 +481,11 @@ int gbl_enable_berkdb_retry_deadlock_bias = 0;
 int gbl_enable_cache_internal_nodes = 1;
 int gbl_rep_process_txn_time = 0;
 int gbl_utxnid_log = 1;
+/* Snapshot isolation.  Turning this off (lrl 'disable_snapshot_isolation')
+ * rejects SNAPSHOT/SERIALIZABLE transactions and stops us from maintaining the
+ * commit-LSN (utxnid) map, which is a per-committed-transaction memory cost
+ * that only snapshot isolation needs. */
+int gbl_snapshot_isolation = 1;
 int gbl_test_commit_lsn_map = 0;
 
 /* how many times we retry osql for verify */
@@ -1671,8 +1680,10 @@ static void finish_clean()
         abort();
 }
 
-void call_abort(int s)
+/* exit-alarm fired: core-dump so we can see what we are stuck on */
+static void abort_stalled_exit(int signum)
 {
+    logmsg(LOGMSG_FATAL, "CLEAN EXIT: stalled, aborting\n");
     abort();
 }
 
@@ -1687,9 +1698,9 @@ static void begin_clean_exit(void)
 
     logmsg(LOGMSG_INFO, "CLEAN EXIT: alarm time %d\n", alarmtime);
 
-#ifndef NDEBUG
-    signal(SIGALRM, call_abort);
-#endif
+    if (gbl_abort_on_stalled_exit)
+        signal(SIGALRM, abort_stalled_exit);
+
     /* this defaults to 5 minutes */
     alarm(alarmtime);
 
@@ -1700,6 +1711,10 @@ static void begin_clean_exit(void)
     block_new_requests(thedb);
 
     wait_for_transactions();
+
+    /* The transaction grace period above is an intended wait; restart the
+     * stall watchdog so it times only the exit work that follows. */
+    alarm(alarmtime);
 
     print_all_time_accounting();
     wait_for_sc_to_stop("exit", __func__, __LINE__);
@@ -1749,6 +1764,9 @@ void clean_exit(void)
 
     logmsg(LOGMSG_INFO, "CLEAN EXIT: alarm time %d\n", alarmtime);
 
+    if (gbl_abort_on_stalled_exit)
+        signal(SIGALRM, abort_stalled_exit);
+
     /* this defaults to 5 minutes */
     alarm(alarmtime);
 
@@ -1759,6 +1777,10 @@ void clean_exit(void)
     block_new_requests(thedb);
 
     wait_for_transactions();
+
+    /* The transaction grace period above is an intended wait; restart the
+     * stall watchdog so it times only the exit work that follows. */
+    alarm(alarmtime);
 
     print_all_time_accounting();
     wait_for_sc_to_stop("exit", __func__, __LINE__);
@@ -3814,6 +3836,16 @@ static int init(int argc, char **argv)
                MAX_DBNAME_LENGTH);
         return -1;
     }
+    /* Coerce the dbname to lower case. The client (cdb2_open) lower-cases the
+     * dbname it connects with, so the server must use the same canonical form
+     * for its name to match -- regardless of how it was cased on the command
+     * line. This flows on to gbl_dbname, dbenv->envname and all the
+     * lrl/directory paths derived from dbname below. In import mode dbname is a
+     * read-only literal (and already lower case), so skip it. */
+    if (!gbl_import_mode) {
+        for (char *p = dbname; *p; p++)
+            *p = tolower((unsigned char)*p);
+    }
     strcpy(gbl_dbname, dbname);
 
     char tmpuri[1024];
@@ -4777,8 +4809,8 @@ void *statthd(void *p)
         curr_conns = net_get_num_current_non_appsock_accepts(thedb->handle_sibling)+ active_appsock_conns;
         conn_timeouts = net_get_num_accept_timeouts(thedb->handle_sibling);
 
-        bdb_get_bpool_counters(thedb->bdb_env, (int64_t *)&bpool_hits,
-                               (int64_t *)&bpool_misses, &rw_evicts);
+        bdb_get_bpool_counters(thedb->bdb_env, (int64_t *)&bpool_hits, (int64_t *)&bpool_misses, NULL, NULL, NULL, NULL,
+                               &rw_evicts);
 
         bdb_get_lock_counters(thedb->bdb_env, &ndeadlocks, &nlocks_aborted,
                               &nlockwaits, NULL);
@@ -6379,7 +6411,6 @@ int comdb2_reload_schemas(void *dbenv, void *inlsn)
     extern int gbl_watcher_thread_ran;
     uint64_t format;
     int bdberr = 0;
-    int rlstate;
     int rc;
     int ii;
     int stripes, blobstripe;
@@ -6457,23 +6488,7 @@ retry_tran:
         abort();
     }
 
-    if ((rc = bdb_get_rowlocks_state(&rlstate, tran, &bdberr)) != 0) {
-        logmsg(LOGMSG_ERROR, "Get rowlocks llmeta failed, rc=%d bdberr=%d\n",
-               rc, bdberr);
-        abort();
-    }
-
-    switch (rlstate) {
-    case LLMETA_ROWLOCKS_ENABLED:
-    case LLMETA_ROWLOCKS_ENABLED_MASTER_ONLY:
-        gbl_rowlocks = 1;
-        gbl_sql_tranlevel_default = TRANLEVEL_SNAPISOL;
-    case LLMETA_ROWLOCKS_DISABLED:
-        gbl_rowlocks = 0;
-        gbl_sql_tranlevel_default = gbl_sql_tranlevel_preserved;
-    default:
-        break;
-    }
+    /* Rowlocks state is applied by backend_open_tran() below. */
 
     bdb_get_genid_format(&format, &bdberr);
     bdb_genid_set_format(thedb->bdb_env, format);

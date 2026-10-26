@@ -58,6 +58,7 @@
 #include "sc_logic.h"
 #include "eventlog.h"
 #include <disttxn.h>
+#include "fingerprint.h"
 
 #define MAX_CLUSTER REPMAX
 
@@ -1711,6 +1712,83 @@ osqlcomm_usedb_rpl_uuid_type_get(osql_usedb_rpl_uuid_t *p_osql_usedb_uuid_rpl,
                                        p_buf_end);
     p_buf =
         osqlcomm_usedb_type_get(&(p_osql_usedb_uuid_rpl->dt), p_buf, p_buf_end);
+
+    return p_buf;
+}
+
+typedef struct osql_fingerprint {
+    unsigned char fingerprint[FINGERPRINTSZ]; /* MD5 of normalized SQL */
+} osql_fingerprint_t;
+
+enum { OSQLCOMM_FINGERPRINT_TYPE_LEN = FINGERPRINTSZ };
+
+BB_COMPILE_TIME_ASSERT(osqlcomm_fingerprint_type_len, sizeof(osql_fingerprint_t) == OSQLCOMM_FINGERPRINT_TYPE_LEN);
+
+static uint8_t *osqlcomm_fingerprint_type_put(const osql_fingerprint_t *p_osql_fingerprint, uint8_t *p_buf,
+                                              const uint8_t *p_buf_end)
+{
+    if (p_buf_end < p_buf || OSQLCOMM_FINGERPRINT_TYPE_LEN > p_buf_end - p_buf)
+        return NULL;
+
+    /* raw opaque bytes, no byte-swap (like a uuid) */
+    p_buf =
+        buf_no_net_put(&(p_osql_fingerprint->fingerprint), sizeof(p_osql_fingerprint->fingerprint), p_buf, p_buf_end);
+
+    return p_buf;
+}
+
+static const uint8_t *osqlcomm_fingerprint_type_get(osql_fingerprint_t *p_osql_fingerprint, const uint8_t *p_buf,
+                                                    const uint8_t *p_buf_end)
+{
+    if (p_buf_end < p_buf || OSQLCOMM_FINGERPRINT_TYPE_LEN > p_buf_end - p_buf)
+        return NULL;
+
+    p_buf =
+        buf_no_net_get(&(p_osql_fingerprint->fingerprint), sizeof(p_osql_fingerprint->fingerprint), p_buf, p_buf_end);
+
+    return p_buf;
+}
+
+typedef struct osql_fingerprint_rpl {
+    osql_rpl_t hd;
+    osql_fingerprint_t dt;
+} osql_fingerprint_rpl_t;
+
+enum { OSQLCOMM_FINGERPRINT_RPL_TYPE_LEN = OSQLCOMM_RPL_TYPE_LEN + OSQLCOMM_FINGERPRINT_TYPE_LEN };
+
+BB_COMPILE_TIME_ASSERT(osqlcomm_fingerprint_rpl_type_len,
+                       sizeof(osql_fingerprint_rpl_t) == OSQLCOMM_FINGERPRINT_RPL_TYPE_LEN);
+
+static uint8_t *osqlcomm_fingerprint_rpl_type_put(const osql_fingerprint_rpl_t *p_fingerprint_rpl, uint8_t *p_buf,
+                                                  uint8_t *p_buf_end)
+{
+    if (p_buf_end < p_buf || OSQLCOMM_FINGERPRINT_RPL_TYPE_LEN > (p_buf_end - p_buf))
+        return NULL;
+
+    p_buf = osqlcomm_rpl_type_put(&(p_fingerprint_rpl->hd), p_buf, p_buf_end);
+    p_buf = osqlcomm_fingerprint_type_put(&(p_fingerprint_rpl->dt), p_buf, p_buf_end);
+
+    return p_buf;
+}
+
+typedef struct osql_fingerprint_rpl_uuid {
+    osql_uuid_rpl_t hd;
+    osql_fingerprint_t dt;
+} osql_fingerprint_rpl_uuid_t;
+
+enum { OSQLCOMM_FINGERPRINT_RPL_UUID_TYPE_LEN = OSQLCOMM_UUID_RPL_TYPE_LEN + OSQLCOMM_FINGERPRINT_TYPE_LEN };
+
+BB_COMPILE_TIME_ASSERT(osqlcomm_fingerprint_rpl_uuid_type_len,
+                       sizeof(osql_fingerprint_rpl_uuid_t) == OSQLCOMM_FINGERPRINT_RPL_UUID_TYPE_LEN);
+
+static uint8_t *osqlcomm_fingerprint_uuid_rpl_type_put(const osql_fingerprint_rpl_uuid_t *p_fingerprint_uuid_rpl,
+                                                       uint8_t *p_buf, uint8_t *p_buf_end)
+{
+    if (p_buf_end < p_buf || OSQLCOMM_FINGERPRINT_RPL_UUID_TYPE_LEN > (p_buf_end - p_buf))
+        return NULL;
+
+    p_buf = osqlcomm_uuid_rpl_type_put(&(p_fingerprint_uuid_rpl->hd), p_buf, p_buf_end);
+    p_buf = osqlcomm_fingerprint_type_put(&(p_fingerprint_uuid_rpl->dt), p_buf, p_buf_end);
 
     return p_buf;
 }
@@ -4122,6 +4200,64 @@ int osql_send_usedb(osql_target_t *target, unsigned long long rqid, uuid_t uuid,
 }
 
 /**
+ * Send OSQL_FINGERPRINT op: tells the master which statement the following
+ * write ops belong to. Fixed 16-byte payload, so no trailing send.
+ */
+int osql_send_fingerprint(osql_target_t *target, unsigned long long rqid, uuid_t uuid, const unsigned char *fingerprint,
+                          int type)
+{
+    int msglen;
+    int rc = 0;
+
+    uint8_t buf[(int)OSQLCOMM_FINGERPRINT_RPL_UUID_TYPE_LEN > (int)OSQLCOMM_FINGERPRINT_RPL_TYPE_LEN
+                    ? OSQLCOMM_FINGERPRINT_RPL_UUID_TYPE_LEN
+                    : OSQLCOMM_FINGERPRINT_RPL_TYPE_LEN];
+
+    if (check_master(target))
+        return OSQL_SEND_ERROR_WRONGMASTER;
+
+    if (rqid == OSQL_RQID_USE_UUID) {
+        osql_fingerprint_rpl_uuid_t fp_uuid_rpl = {{0}};
+        uint8_t *p_buf = buf;
+        uint8_t *p_buf_end = (p_buf + OSQLCOMM_FINGERPRINT_RPL_UUID_TYPE_LEN);
+
+        msglen = OSQLCOMM_FINGERPRINT_RPL_UUID_TYPE_LEN;
+
+        fp_uuid_rpl.hd.type = OSQL_FINGERPRINT;
+        comdb2uuidcpy(fp_uuid_rpl.hd.uuid, uuid);
+        memcpy(fp_uuid_rpl.dt.fingerprint, fingerprint, FINGERPRINTSZ);
+
+        if (!(p_buf = osqlcomm_fingerprint_uuid_rpl_type_put(&fp_uuid_rpl, p_buf, p_buf_end))) {
+            logmsg(LOGMSG_ERROR, "%s:%s returns NULL\n", __func__, "osqlcomm_fingerprint_uuid_rpl_type_put");
+            return -1;
+        }
+        type = osql_net_type_to_net_uuid_type(NET_OSQL_SOCK_RPL);
+    } else {
+        osql_fingerprint_rpl_t fp_rpl = {{0}};
+        uint8_t *p_buf = buf;
+        uint8_t *p_buf_end = (p_buf + OSQLCOMM_FINGERPRINT_RPL_TYPE_LEN);
+
+        msglen = OSQLCOMM_FINGERPRINT_RPL_TYPE_LEN;
+
+        fp_rpl.hd.type = OSQL_FINGERPRINT;
+        fp_rpl.hd.sid = rqid;
+        memcpy(fp_rpl.dt.fingerprint, fingerprint, FINGERPRINTSZ);
+
+        if (!(p_buf = osqlcomm_fingerprint_rpl_type_put(&fp_rpl, p_buf, p_buf_end))) {
+            logmsg(LOGMSG_ERROR, "%s:%s returns NULL\n", __func__, "osqlcomm_fingerprint_rpl_type_put");
+            return -1;
+        }
+    }
+
+    rc = target->send(target, type, &buf, msglen, 0, NULL, 0);
+
+    if (rc)
+        logmsg(LOGMSG_ERROR, "%s target->send returns rc=%d\n", __func__, rc);
+
+    return rc;
+}
+
+/**
  * Send UPDCOLS op
  * It handles remote/local connectivity
  *
@@ -5988,6 +6124,12 @@ static int conv_rc_sql2blkop(struct ireq *iq, int step, int ixnum, int rc,
         ret = rc;
         break;
 
+    case ERR_BADREQ:
+        /* A malformed osql packet. The caller describes the specific problem
+           through reqerrstr() before it calls us. */
+        ret = rc;
+        break;
+
     default:
         reqerrstr(iq, COMDB2_BLK_RC_FAIL_COMMIT,
                   "generic internal exception rc = %d", rc);
@@ -6041,10 +6183,14 @@ int dbtable_get_highest_genid(struct dbtable *table, unsigned long long *genids)
         if (rc == IX_FND)
             logmsg(LOGMSG_INFO, "%s: LOOKING FOR %s STRIPE %d found genid %llx (%lld)\n", __func__, table->tablename, i,
                    genids[i], genids[i]);
-        else if (rc == 1)
+        else if (rc == 1) {
+            /* nothing in this stripe: say so explicitly rather than relying on
+             * the caller having zeroed the array
+             */
+            genids[i] = 0ULL;
             logmsg(LOGMSG_INFO, "%s: LOOKING FOR %s STRIPE %d empty stripe, genid will be 0\n", __func__,
                    table->tablename, i);
-        else if (rc < 0 || bdberr != BDBERR_NOERROR) {
+        } else if (rc < 0 || bdberr != BDBERR_NOERROR) {
             return -1;
         }
     }
@@ -6418,6 +6564,7 @@ static int _process_partitioning_retro(timepart_sc_arg_t *arg)
     struct errstat err = {0};
     int rc = 0;
     int ii;
+    int attached = 0; /* set once the table owns retros */
 
     /* determine retroactive time boundaries for the shards */
     int len = sizeof(struct timepart_retro) +
@@ -6436,6 +6583,11 @@ static int _process_partitioning_retro(timepart_sc_arg_t *arg)
                                                 sc->partition.u.tpt.retention * sizeof(int));
     retros->cs = (timepart_retro_ctr_t *)((char *)retros + sizeof(struct timepart_retro) +
                                           sc->partition.u.tpt.retention * (sizeof(int) + sizeof(int *)));
+    /* set n before initializing the mutexes: timepart_retro_free() uses it to
+     * know how many to destroy, and we can fail before
+     * timepart_populate_timelimits() gets to set it to the same value
+     */
+    retros->n = sc->partition.u.tpt.retention;
     for (ii = 0; ii < sc->partition.u.tpt.retention; ii++) {
         pthread_mutex_init(&retros->cs[ii].mtx, 0);
     }
@@ -6471,19 +6623,11 @@ static int _process_partitioning_retro(timepart_sc_arg_t *arg)
     }
     retros->ss[sc->partition.u.tpt.retention - 1] = arg->s;
 
-    /* set the maximum genid for each stripe */
-    for (int stripe = 0; stripe < sc->newdb->dtastripe; stripe++) {
-        for (ii = 0; ii < sc->partition.u.tpt.retention; ii++) {
-            unsigned long long genid = retros->cs[ii].resume_genids[stripe];
-            if (genid > retros->resume_genids[stripe]) {
-                logmsg(LOGMSG_INFO,
-                       "%s: increased stripe %d resume genid from %llx (%lld) to %llx (%lld) per shard %s\n", __func__,
-                       stripe, retros->resume_genids[stripe], retros->resume_genids[stripe], genid, genid,
-                       sc->tablename);
-                retros->resume_genids[stripe] = genid;
-            }
-        }
-    }
+    /* NOTE: the per shard cs[].resume_genids collected above are consumed by
+     * do_alter_table(), which maxes them into the existing table's sc_genids
+     * so that a resume does not redo rows the previous master already
+     * distributed
+     */
 
     /* alter existing shard */
     arg->indx = 0;
@@ -6492,8 +6636,10 @@ static int _process_partitioning_retro(timepart_sc_arg_t *arg)
     sc = arg->s;
     sc->kind = SC_ALTERTABLE;
     struct dbtable *db = get_dbtable_by_name(arg->part_name);
+    /* from here on the table owns retros, live_sc_off() frees it */
     db->sharding_arg = retros;
     db->sharding_func = timepart_retro_route;
+    attached = 1;
     sc->newpartition = newpartition;
     sc->force_rebuild = 1;
     /* run this async, this can be in upgrade thread */
@@ -6517,7 +6663,15 @@ static int _process_partitioning_retro(timepart_sc_arg_t *arg)
         goto err;
     }
 err:
-    return 0;
+    if (!attached) {
+        /* the table never took ownership, nothing else is going to free it */
+        timepart_retro_free(&arg->retros);
+    }
+    /* rc is 0 when we get here from the success path; the failures above all
+     * set it, and the caller has to see them: schema changes that never got
+     * started leave nothing behind for bplog_schemachange_wait to notice
+     */
+    return rc;
 }
 
 static struct schema_change_type* _create_logical_cron_systable(const char *tblname);
@@ -7422,6 +7576,28 @@ done_delete:
         }
     } break;
 
+    case OSQL_FINGERPRINT: {
+        osql_fingerprint_t dt = {{0}};
+        /* p_buf_end from the struct size, as OSQL_USEDB / OSQL_STARTGEN do;
+         * the _get below still bounds-checks against it. */
+        const uint8_t *p_buf_end = p_buf + sizeof(osql_fingerprint_t);
+        if (!osqlcomm_fingerprint_type_get(&dt, p_buf, p_buf_end)) {
+            logmsg(LOGMSG_ERROR, "%s: failed to read OSQL_FINGERPRINT\n", __func__);
+            break;
+        }
+        /* Arm this thread; cleared once the session finishes applying. */
+        bdb_fingerprint_rtstats_set_write(dt.fingerprint, FINGERPRINTSZ, fingerprint_has_main_entry(dt.fingerprint));
+
+        /* Relay to the replicants, which redo this work from the log. Purely
+         * diagnostic, so a failure here must not fail the transaction. */
+        if (gbl_log_fingerprint && trans) {
+            int fingerprint_bdberr = 0;
+            if (bdb_llog_fingerprint_tran(thedb->bdb_env, trans, dt.fingerprint, &fingerprint_bdberr) != 0) {
+                logmsg(LOGMSG_ERROR, "%s: failed to log fingerprint, bdberr %d\n", __func__, fingerprint_bdberr);
+            }
+        }
+    } break;
+
     case OSQL_UPDREC:
     case OSQL_UPDATE: {
         osql_upd_t dt;
@@ -7716,6 +7892,21 @@ done_delete:
 
         dt.id &= ~OSQL_BLOB_ODH_BIT;
 
+        if (iq->debug)
+            reqprintf(iq, "OSQL_QBLOB id %d seq %llu bloblen %d odh %d", dt.id, dt.seq, dt.bloblen, odhready ? 1 : 0);
+
+        if (dt.id < 0 || dt.id >= MAXBLOBS) {
+            uuidstr_t us;
+            if (iq->debug)
+                reqprintf(iq, "QBLOB ID OUT OF RANGE %d (0..%d)", dt.id, MAXBLOBS - 1);
+            logmsg(LOGMSG_ERROR,
+                   "%s %s OSQL_QBLOB blob id %d out of range, failing the "
+                   "transaction\n",
+                   __func__, comdb2uuidstr(uuid, us), dt.id);
+            reqerrstr(iq, COMDB2_ADD_RC_INVL_BLOB, "blob id %d out of range (0..%d)", dt.id, MAXBLOBS - 1);
+            return conv_rc_sql2blkop(iq, step, -1, ERR_BADREQ, err, NULL, 0);
+        }
+
         if (gbl_enable_osql_logging) {
             int jj = 0;
             uuidstr_t us;
@@ -7727,6 +7918,8 @@ done_delete:
         }
 
         if (blobs[dt.id].exists) {
+            if (iq->debug)
+                reqprintf(iq, "QBLOB DUPLICATE ID %d (ignored)", dt.id);
             logmsg(LOGMSG_ERROR, 
                     "%s received a duplicated blob id %d! (ignoring duplicates)\n",
                     __func__, dt.id);
@@ -7734,6 +7927,8 @@ done_delete:
         /* Blob isn't used so we sent a short token rather than the entire blob.
            */
         else if (dt.bloblen == OSQL_BLOB_FILLER_LENGTH) {
+            if (iq->debug)
+                reqprintf(iq, "QBLOB FILLER ID %d", dt.id);
             *flags |= OSQL_PROCESS_FLAGS_BLOB_OPTIMIZATION;
             blobs[dt.id].length = dt.bloblen;
             blobs[dt.id].exists = 1;
@@ -7759,6 +7954,8 @@ done_delete:
 
             } else {
                 /* null blob */
+                if (iq->debug)
+                    reqprintf(iq, "QBLOB NULL ID %d", dt.id);
                 blobs[dt.id].exists = 0;
                 blobs[dt.id].data = NULL;
                 blobs[dt.id].length = 0;
@@ -7904,6 +8101,7 @@ done_delete:
                         "failing the transaction\n",
                 __func__, comdb2uuidstr(uuid, us), type);
 
+        reqerrstr(iq, COMDB2_BLK_RC_UNKN_OP, "unknown osql opcode %u", type);
         return conv_rc_sql2blkop(iq, step, -1, ERR_BADREQ, err, NULL, 0);
     }
     }

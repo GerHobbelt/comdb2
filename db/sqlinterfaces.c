@@ -1255,7 +1255,7 @@ static void sql_statement_done(struct sql_thread *thd, struct reqlogger *logger,
     h->when = thd->stime;
     h->txnid = clnt->osql.rqid;
 
-    if (!can_consume(clnt))
+    if (clnt->pPool == NULL && !can_consume(clnt))
         time_metric_add(thedb->service_time, h->cost.time);
     clnt->last_cost = (int64_t) h->cost.cost;
 
@@ -1610,10 +1610,11 @@ static void sql_update_usertran_state(struct sqlclntstate *clnt)
 
             clnt->in_client_trans = 1;
 
-            assert(clnt->ddl_tables == NULL && clnt->dml_tables == NULL &&
-                   clnt->ddl_contexts == NULL);
+            assert(clnt->ddl_tables == NULL && clnt->dml_tables == NULL && clnt->ddl_contexts == NULL &&
+                   clnt->ddl_new_tables == NULL);
             clnt->ddl_tables = hash_init_strcase(0);
             clnt->dml_tables = hash_init_strcase(0);
+            clnt->ddl_new_tables = hash_init_strcase(0);
             clnt->ddl_contexts = hash_init_strcaseptr(offsetof(struct clnt_ddl_context, name));
         }
     } else if (meta == TSMC_COMMIT) {
@@ -2438,8 +2439,10 @@ int handle_sql_commitrollback(struct sqlthdstate *thd,
 
     destroy_hash(clnt->ddl_tables, free_it);
     destroy_hash(clnt->dml_tables, free_it);
+    destroy_hash(clnt->ddl_new_tables, free_it);
     clnt->ddl_tables = NULL;
     clnt->dml_tables = NULL;
+    clnt->ddl_new_tables = NULL;
     destroy_hash(clnt->ddl_contexts, free_clnt_ddl_context);
     clnt->ddl_contexts = NULL;
 
@@ -3370,16 +3373,33 @@ static int get_prepared_stmt_int(struct sqlthdstate *thd,
 
     if (rec->stmt) {
         thd->sqlthd->prepms = comdb2_time_epochms() - startPrepMs;
-        if (!t) prepare_fingerprint(clnt, rec, fingerprint, flags);
+        if (!t)
+            t = prepare_fingerprint(clnt, rec, fingerprint, flags);
         reqlog_set_fingerprint(thd->logger, (const char *)fingerprint, FINGERPRINTSZ);
 
         sqlite3_resetclock(rec->stmt);
         thr_set_current_sql(rec->sql);
+
+        /* t is this fingerprint's gbl_fingerprint_hash entry (NULL until its
+         * first execution completes); pass its presence as has_main_entry. */
+        if (gbl_fingerprint_queries)
+            bdb_fingerprint_rtstats_set(clnt->work.aFingerprint, FINGERPRINTSZ, t != NULL);
     } else if (rc == 0) {
         // No stmt and no error -> Empty sql string or just comment.
         rc = ERR_SQL_PREPARE;
     }
     if (rc) {
+        /*
+        ** The pre-dispatch fingerprint preview (see
+        ** preview_and_calc_fingerprint) may have populated the original
+        ** normalized SQL and fingerprint so that dispatch could route this
+        ** query to a named SQL pool.  A successful prepare replaces both via
+        ** prepare_fingerprint(); a failed prepare does not.  Discard the
+        ** preview fingerprint here so that invalid SQL continues to be logged
+        ** with the all-zero fingerprint, matching historical behavior.
+        */
+        free_original_normalized_sql(clnt);
+        memset(clnt->work.aFingerprint, 0, FINGERPRINTSZ);
         _prepare_error(thd, clnt, rec, rc, err);
     } else {
         clnt->verify_remote_schemas = 0;
@@ -4111,6 +4131,10 @@ static void handle_sqlite_error(struct sqlthdstate *thd,
 static void sqlite_done(struct sqlthdstate *thd, struct sqlclntstate *clnt,
                         struct sql_state *rec, int outrc)
 {
+    /* Mirror the guard on the paired ..._set() in get_prepared_stmt_int(). */
+    if (gbl_fingerprint_queries)
+        bdb_fingerprint_rtstats_clear();
+
     sqlite3_stmt *stmt = rec->stmt;
     int distributed = 0;
 
@@ -4574,7 +4598,6 @@ static void sqlengine_work_lua_thread(void *thddata, void *work)
     thr_set_user("appsock", (intptr_t)clnt->appsock_id);
 
     clnt->osql.timings.query_dispatched = osql_log_time();
-    clnt->deque_timeus = comdb2_time_epochus();
     clnt->thd = thd;
     /* Reset the cancel-statement flag */
     if (clnt->discard_this) {
@@ -4736,6 +4759,8 @@ void clnt_to_ruleset_item_criteria(
       clnt->current_user.have_name ? clnt->current_user.name : NULL;
   context->zSql = clnt->sql;
   context->pFingerprint = clnt->work.aFingerprint;
+  clnt->plugin.get_authdata(clnt);
+  context->zIdentity = clnt->externalAuthUser;
 }
 
 static int can_execute_sql_query_now(
@@ -4853,7 +4878,6 @@ void sqlengine_work_appsock(struct sqlthdstate *thd, struct sqlclntstate *clnt)
     clnt->was_consumer = 0;
     clnt_change_state(clnt, CONNECTION_RUNNING);
     clnt->osql.timings.query_dispatched = osql_log_time();
-    clnt->deque_timeus = comdb2_time_epochus();
 
     reqlog_set_origin(thd->logger, "%s", clnt->origin);
 
@@ -4948,6 +4972,7 @@ static void sqlengine_work_appsock_pp(struct thdpool *pool, void *work,
 
     switch (op) {
     case THD_RUN:
+        clnt->deque_timeus = comdb2_time_epochus();
         if (clnt->exec_lua_thread)
             sqlengine_work_lua_thread(thddata, work);
         else
@@ -5201,9 +5226,7 @@ static int verify_dispatch_sql_query(struct sqlclntstate *clnt, int force_dispat
         return 0;
     }
 
-    if (gbl_fingerprint_queries &&
-        comdb2_ruleset_fingerprints_allowed()) {
-        /* IGNORED */
+    if (gbl_fingerprint_queries) {
         preview_and_calc_fingerprint(clnt);
     }
 
@@ -5393,8 +5416,10 @@ void cleanup_clnt(struct sqlclntstate *clnt)
 
     destroy_hash(clnt->ddl_tables, free_it);
     destroy_hash(clnt->dml_tables, free_it);
+    destroy_hash(clnt->ddl_new_tables, free_it);
     clnt->ddl_tables = NULL;
     clnt->dml_tables = NULL;
+    clnt->ddl_new_tables = NULL;
     destroy_hash(clnt->ddl_contexts, free_clnt_ddl_context);
     clnt->ddl_contexts = NULL;
 
@@ -5429,6 +5454,29 @@ int cdb2_in_client_trans() {
         return 0;
 
     return clnt->in_client_trans;
+}
+
+/* Release one of the genshard partition arrays built by the SET PARTITION
+ * DBS/COLS/SHARDS commands. nelems must be the count the array was allocated
+ * with; the SET handlers keep remsql_set.numdbs/numcols in sync with the
+ * allocation by freeing an array whenever its count changes. */
+void free_partition_string_array(char ***arr, uint32_t nelems)
+{
+    if (!*arr)
+        return;
+    for (uint32_t i = 0; i < nelems; i++)
+        free((*arr)[i]);
+    free(*arr);
+    *arr = NULL;
+}
+
+static void free_remsql_set(struct sqlclntstate *clnt)
+{
+    free_partition_string_array(&clnt->remsql_set.dbnames, clnt->remsql_set.numdbs);
+    free_partition_string_array(&clnt->remsql_set.shardnames, clnt->remsql_set.numdbs);
+    free_partition_string_array(&clnt->remsql_set.columns, clnt->remsql_set.numcols);
+    free(clnt->remsql_set.srcdbname);
+    clnt->remsql_set.srcdbname = NULL;
 }
 
 void reset_clnt(struct sqlclntstate *clnt, int initial)
@@ -5621,6 +5669,7 @@ void reset_clnt(struct sqlclntstate *clnt, int initial)
         clear_modsnap_state(clnt);
     }
 
+    free_remsql_set(clnt);
     bzero(&clnt->remsql_set, sizeof(clnt->remsql_set));
     _free_set_commands(clnt);
 }
@@ -6645,6 +6694,7 @@ static void gather_connection_int(struct connection_info *c, struct sqlclntstate
     c->uuid = malloc(strlen(us) + 1);
     snprintf(c->uuid, strlen(us) + 1, "%s", us);
     c->is_canceled = clnt->discard_this;
+    c->pool_name = clnt->pPool ? thdpool_name(clnt->pPool) : NULL;
 }
 
 static void gather_connections_evbuffer(struct connection_info **info, int *num_connections)
@@ -7203,9 +7253,16 @@ int gbl_transaction_grace_period = 60;
 void wait_for_transactions(void) {
     int ntrans;
     int nwaits = 0;
+    int maxwaits = gbl_transaction_grace_period;
+    extern int gbl_abort_on_stalled_exit;
+    extern int gbl_exit_alarm_sec;
 
+    /* This is an intended wait, not a stall: never let it outlive the
+     * exit alarm, which aborts under gbl_abort_on_stalled_exit. */
+    if (gbl_abort_on_stalled_exit && gbl_exit_alarm_sec > 2 && gbl_exit_alarm_sec - 2 < maxwaits)
+        maxwaits = gbl_exit_alarm_sec - 2;
 
-    for (nwaits = 0; nwaits < gbl_transaction_grace_period; nwaits++) {
+    for (nwaits = 0; nwaits < maxwaits; nwaits++) {
         ntrans = 0;
         struct connection_info *connections;
         int nconnections;

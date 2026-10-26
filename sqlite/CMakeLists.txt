@@ -44,6 +44,7 @@ add_library(sqlite
   ext/comdb2/queues.c
   ext/comdb2/repl_stats.c
   ext/comdb2/repnetqueue.c
+  ext/comdb2/ruleset.c
   ext/comdb2/sample_queries.c
   ext/comdb2/schistory.c
   ext/comdb2/scstatus.c
@@ -155,9 +156,9 @@ if (${CMAKE_C_COMPILER_ID} STREQUAL GNU OR ${CMAKE_C_COMPILER_ID} STREQUAL Clang
   set_source_files_properties(src/hash.c PROPERTIES COMPILE_FLAGS "-Wno-char-subscripts")
   set_source_files_properties(src/select.c PROPERTIES COMPILE_FLAGS "-Wno-unused-value")
   set_source_files_properties(src/build.c PROPERTIES COMPILE_FLAGS "-Wno-misleading-indentation")
-  set_source_files_properties(src/where.c PROPERTIES COMPILE_FLAGS "-Wno-misleading-indentation")
 endif()
 if (${CMAKE_C_COMPILER_ID} STREQUAL GNU)
+  set_source_files_properties(parse.c PROPERTIES COMPILE_FLAGS "-Wno-trivial-auto-var-init")
   set_source_files_properties(src/trigger.c src/status.c PROPERTIES COMPILE_FLAGS "-Wno-unused-but-set-variable -Wno-unused-const-variable")
 elseif(${CMAKE_C_COMPILER_ID} STREQUAL Clang OR ${CMAKE_C_COMPILER_ID} STREQUAL AppleClang)
   set_source_files_properties(src/trigger.c src/status.c PROPERTIES COMPILE_FLAGS "-Wno-unused-const-variable")

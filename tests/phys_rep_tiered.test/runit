@@ -1185,6 +1185,9 @@ function run_generated_tests()
         while [[ $rc != 0 && $cnt -lt 10 ]] ; do
             echo "Result not matching, retrying $cnt"
             sleep 5
+            # Refetch the source too: a replicant read mid-truncate_time
+            # serves the pre-truncate state, and never converges otherwise.
+            ${CDB2SQL_EXE} -s --tabs --maxretries=100000 -v -f $query_cmd ${CDB2_OPTIONS} $dbname default 2> src.err > src.out
             ${CDB2SQL_EXE} -s --tabs -f $query_cmd ${REPL_CLUS_DBNAME} --host ${REPL_CLUS_HOST} 2> dest.err > dest.out
             diff src.out dest.out
             rc=$?
@@ -2178,6 +2181,267 @@ function phys_rep_nomatch
     return 0
 }
 
+# DRQS 185276960: assert tunable defaults. verify_source_range ships ON (the
+# connect-time coverage check has no compatibility concerns and is the primary
+# fix). keepalive_v2 ships OFF so a new sender does not invoke the v2 keepalive SP
+# against an older metadb that cannot tolerate a missing firstfile column -- but
+# the firstfile test variant turns it on via its .testopts, so assert per-variant.
+function phys_rep_verify_tunable_defaults
+{
+    echo "== phys_rep_verify_tunable_defaults =="
+    local q="select value from comdb2_tunables where name="
+    local vsr ka2 thr snt
+    vsr=$($CDB2SQL_EXE --tabs $CDB2_OPTIONS $DBNAME default "${q}'physrep_verify_source_range'")
+    ka2=$($CDB2SQL_EXE --tabs $CDB2_OPTIONS $DBNAME default "${q}'physrep_keepalive_v2'")
+    thr=$($CDB2SQL_EXE --tabs $CDB2_OPTIONS $DBNAME default "${q}'physrep_no_source_alarm_threshold'")
+    snt=$($CDB2SQL_EXE --tabs $CDB2_OPTIONS $DBNAME default "${q}'physrep_skip_noop_truncation'")
+    echo "verify_source_range=$vsr keepalive_v2=$ka2 no_source_alarm_threshold=$thr skip_noop_truncation=$snt FIRSTFILE=$FIRSTFILE"
+    [[ "$vsr" == "ON" ]] || cleanFailExit "physrep_verify_source_range should default ON (got '$vsr')"
+    [[ "$thr" == "10" ]] || cleanFailExit "physrep_no_source_alarm_threshold should default 10 (got '$thr')"
+    [[ "$snt" == "ON" ]] || cleanFailExit "physrep_skip_noop_truncation should default ON (got '$snt')"
+    if [[ "$FIRSTFILE" == "1" ]]; then
+        [[ "$ka2" == "ON" ]] || cleanFailExit "physrep_keepalive_v2 should be ON in firstfile variant (got '$ka2')"
+    else
+        [[ "$ka2" == "OFF" ]] || cleanFailExit "physrep_keepalive_v2 should default OFF (got '$ka2')"
+    fi
+    return 0
+}
+
+# A re-registering physrep rewinds unconditionally, but it is normally a
+# byte-exact prefix of its source and has nothing to unwind.  Re-register
+# under write load, so the end-of-log sits mid-stream past the last commit --
+# the case only the forward compare catches -- and verify we log the skip and
+# leave log_cursor_gen (which every tier below watches) alone.
+function physrep_skip_noop_truncation_test
+{
+    echo "== physrep_skip_noop_truncation_test =="
+    local skipmsg="skipping truncation"
+    local lcq="select logcgen from comdb2_transaction_logs(NULL, NULL, 0x8) limit 1"
+    local rewindmsg="Rewind to lsn"
+    local name logFile before after gen_before gen_after x cnt rw_before rw_after tries
+    local stopfile=$TESTDIR/ckskipnoop.stop.$$
+
+    $CDB2SQL_EXE $CDB2_OPTIONS $DBNAME default "create table if not exists ckskipnoop(a int)"
+    $CDB2SQL_EXE $CDB2_OPTIONS $DBNAME default "insert into ckskipnoop select * from generate_series(1, 100)"
+
+    # Catch up before the writer starts -- after that the count moves.
+    for node in $CLUSTER ; do
+        name="${REPL_DBNAME_PREFIX}_${node}"
+        cnt=0
+        x=$($CDB2SQL_EXE --tabs ${CDB2_OPTIONS} --host $node $name "select count(*) from ckskipnoop" 2>/dev/null)
+        while [[ "$x" != "100" ]]; do
+            sleep 1
+            let cnt=cnt+1
+            if [[ $cnt -gt 60 ]]; then
+                cleanFailExit "$name on $node never caught up (count='$x')"
+            fi
+            x=$($CDB2SQL_EXE --tabs ${CDB2_OPTIONS} --host $node $name "select count(*) from ckskipnoop" 2>/dev/null)
+        done
+        echo "$name on $node has caught up"
+    done
+
+    # Keep the log advancing so each physrep re-registers with a non-commit
+    # record at its end-of-log.
+    rm -f $stopfile
+    (
+        while [[ ! -f $stopfile ]]; do
+            $CDB2SQL_EXE $CDB2_OPTIONS $DBNAME default \
+                "insert into ckskipnoop select * from generate_series(1, 50)" >/dev/null 2>&1
+            sleep 1
+        done
+    ) &
+    local writerpid=$!
+
+    for node in $CLUSTER ; do
+        name="${REPL_DBNAME_PREFIX}_${node}"
+        logFile=$TESTDIR/logs/${name}.log
+
+        # Re-registration may land on a source behind our end-of-log (tiers
+        # chase the same log at different offsets); that legitimately trims to
+        # the anchor and bumps logcgen.  Only a skip with no interleaved
+        # rewind must hold logcgen; retry until we observe one.
+        tries=0
+        while : ; do
+            before=$(egrep "$skipmsg" $logFile | wc -l)
+            rw_before=$(egrep "$rewindmsg" $logFile | wc -l)
+            gen_before=$($CDB2SQL_EXE --tabs ${CDB2_OPTIONS} --host $node $name "$lcq")
+            echo "Forcing re-registration on $name@$node (skips=$before rewinds=$rw_before logcgen=$gen_before)"
+            $CDB2SQL_EXE --admin ${CDB2_OPTIONS} --host $node $name "exec procedure sys.cmd.send('physrep_force_registration')"
+
+            # Wait for either outcome -- a pure rewind must reach the retry
+            # below, not time out here.
+            cnt=0
+            after=$before
+            rw_after=$rw_before
+            while [[ "$after" == "$before" && "$rw_after" == "$rw_before" ]]; do
+                sleep 1
+                let cnt=cnt+1
+                if [[ $cnt -gt 60 ]]; then
+                    touch $stopfile
+                    cleanFailExit "$name on $node neither skipped nor rewound after re-registration"
+                fi
+                after=$(egrep "$skipmsg" $logFile | wc -l)
+                rw_after=$(egrep "$rewindmsg" $logFile | wc -l)
+            done
+
+            # Skipped means __log_vtruncate() never ran, so logcgen must hold.
+            gen_after=$($CDB2SQL_EXE --tabs ${CDB2_OPTIONS} --host $node $name "$lcq")
+            # Re-sample rewinds after reading logcgen: a rewind landing between
+            # the loop's last sample and the query must retry, not fail below.
+            rw_after=$(egrep "$rewindmsg" $logFile | wc -l)
+            if [[ "$rw_after" != "$rw_before" ]]; then
+                let tries=tries+1
+                if [[ $tries -gt 5 ]]; then
+                    touch $stopfile
+                    cleanFailExit "$name on $node rewound across $tries re-registrations"
+                fi
+                echo "$name on $node rewound mid-check (source switch), retrying"
+                continue
+            fi
+            if [[ "$gen_after" != "$gen_before" ]]; then
+                touch $stopfile
+                cleanFailExit "$name on $node bumped logcgen ($gen_before -> $gen_after) despite skipping the rewind"
+            fi
+            echo "$name on $node skipped the no-op rewind, logcgen held at $gen_after"
+            break
+        done
+    done
+
+    touch $stopfile
+    wait $writerpid 2>/dev/null
+    rm -f $stopfile
+}
+
+# A clustered physrep must not skip while log_gen is ahead of rep->gen: only the
+# rewind lifts rep->gen and lets its own replicants move again.  Bump the source
+# generation, then check every node of the physrep cluster still advances.
+function physrep_gen_guard_test
+{
+    echo "== physrep_gen_guard_test =="
+    local name="${REPL_CLUS_DBNAME}"
+    local rw_before rw_after x cnt
+
+    $CDB2SQL_EXE $CDB2_OPTIONS $DBNAME default "create table if not exists ckgenguard(a int)"
+    $CDB2SQL_EXE $CDB2_OPTIONS $DBNAME default "insert into ckgenguard select * from generate_series(1, 100)"
+
+    for node in $CLUSTER ; do
+        cnt=0
+        x=$($CDB2SQL_EXE --tabs ${CDB2_OPTIONS} --host $node $name "select count(*) from ckgenguard" 2>/dev/null)
+        while [[ "$x" != "100" ]]; do
+            sleep 1
+            let cnt=cnt+1
+            if [[ $cnt -gt 60 ]]; then
+                cleanFailExit "$name on $node never caught up (count='$x')"
+            fi
+            x=$($CDB2SQL_EXE --tabs ${CDB2_OPTIONS} --host $node $name "select count(*) from ckgenguard" 2>/dev/null)
+        done
+    done
+
+    rw_before=0
+    for node in $CLUSTER ; do
+        let rw_before=rw_before+$(egrep "Rewind to lsn" $TESTDIR/logs/${name}.${node}.log | wc -l)
+    done
+
+    # New source generation: the physrep sees a higher rec-gen and re-truncates.
+    downgradeonce $DBNAME
+    sleep 10
+    $CDB2SQL_EXE $CDB2_OPTIONS $DBNAME default "insert into ckgenguard select * from generate_series(1, 100)"
+
+    # The whole physrep cluster must reach 200, not just its master.
+    for node in $CLUSTER ; do
+        cnt=0
+        x=$($CDB2SQL_EXE --tabs ${CDB2_OPTIONS} --host $node $name "select count(*) from ckgenguard" 2>/dev/null)
+        while [[ "$x" != "200" ]]; do
+            sleep 1
+            let cnt=cnt+1
+            if [[ $cnt -gt 120 ]]; then
+                cleanFailExit "$name on $node stalled at '$x' after the source changed generation"
+            fi
+            x=$($CDB2SQL_EXE --tabs ${CDB2_OPTIONS} --host $node $name "select count(*) from ckgenguard" 2>/dev/null)
+        done
+        echo "$name on $node advanced past the generation change"
+    done
+
+    rw_after=0
+    for node in $CLUSTER ; do
+        let rw_after=rw_after+$(egrep "Rewind to lsn" $TESTDIR/logs/${name}.${node}.log | wc -l)
+    done
+    if [[ "$rw_after" == "$rw_before" ]]; then
+        cleanFailExit "$name skipped the rewind across a generation change (rewinds=$rw_after)"
+    fi
+    echo "$name rewound across the generation change ($rw_before -> $rw_after)"
+}
+
+# DRQS 185276960: exercise the production rollout end to end, in the order it will
+# be performed (only meaningful when we start WITHOUT a firstfile column, i.e. the
+# FIRSTFILE=0 variants):
+#   1. binary deployed, keepalive_v2 off, no firstfile column -> physrep healthy;
+#   2. enable keepalive_v2 while the column is STILL absent -> the (new) SP must
+#      tolerate the missing column and keep refreshing last_keepalive;
+#   3. ALTER add the firstfile column live;
+#   4. keepalive_v2 auto-detects the column and starts populating firstfile,
+#      with no restart -- register_replicant can now range-filter.
+# Run last: it mutates tunables and the metadb schema.
+function phys_rep_firstfile_rollout
+{
+    echo "== phys_rep_firstfile_rollout =="
+
+    if [[ "$FIRSTFILE" == "1" ]]; then
+        echo "skip: variant already has a firstfile column / keepalive_v2 on"
+        return 0
+    fi
+
+    local meta=${REPL_META_DBNAME}
+    local metahost=${REPL_META_HOST}
+
+    # 1. No firstfile column, keepalive_v2 off: registry still maintained (v1).
+    local col
+    col=$($CDB2SQL_EXE --tabs $CDB2_OPTIONS $meta --host $metahost "select count(*) from comdb2_columns where tablename='comdb2_physreps' and columnname='firstfile'")
+    [[ "$col" == "0" ]] || cleanFailExit "expected no firstfile column, got count=$col"
+    local recent
+    recent=$($CDB2SQL_EXE --tabs $CDB2_OPTIONS $meta --host $metahost "select count(*) from comdb2_physreps where last_keepalive > (now() - cast(300 as sec))")
+    [[ "$recent" =~ ^[0-9]+$ ]] && [[ "$recent" -ge 1 ]] || cleanFailExit "registry not being kept alive before rollout (recent=$recent)"
+
+    # 2. Enable keepalive_v2 on the source node(s) while the column is absent.
+    #    The new keepalive_v2 SP must tolerate the missing column (no errors).
+    if [[ -z "$CLUSTER" ]]; then
+        $CDB2SQL_EXE $CDB2_OPTIONS $DBNAME default "put tunable physrep_keepalive_v2 1"
+    else
+        for node in $CLUSTER; do
+            $CDB2SQL_EXE $CDB2_OPTIONS $DBNAME --host $node "put tunable physrep_keepalive_v2 1"
+        done
+    fi
+
+    # Give a couple of keepalive cycles; last_keepalive must keep advancing.
+    sleep 10
+    recent=$($CDB2SQL_EXE --tabs $CDB2_OPTIONS $meta --host $metahost "select count(*) from comdb2_physreps where last_keepalive > (now() - cast(120 as sec))")
+    [[ "$recent" =~ ^[0-9]+$ ]] && [[ "$recent" -ge 1 ]] || cleanFailExit "keepalive_v2 broke keepalive with no firstfile column (recent=$recent)"
+    echo "keepalive_v2 tolerated missing firstfile column"
+
+    # 3. Subsequent schema change: add the firstfile column live on all metadbs.
+    local md
+    for md in "${REPL_META_DBNAME} ${REPL_META_HOST}" \
+              "${REPL_ALTMETA_DBNAME} ${REPL_ALTMETA_HOST}" \
+              "${REPL_ALTMETA_DBNAME2} ${REPL_ALTMETA_HOST2}"; do
+        set -- $md
+        [[ -z "$1" || -z "$2" ]] && continue
+        echo "Adding firstfile column to $1@$2"
+        $CDB2SQL_EXE $CDB2_OPTIONS $1 --host $2 "ALTER TABLE comdb2_physreps ADD COLUMN firstfile INT"
+    done
+
+    # 4. keepalive_v2 should auto-populate firstfile within a few keepalive cycles.
+    local timeout=180 elapsed=0 cnt=0
+    while [[ $elapsed -lt $timeout ]]; do
+        cnt=$($CDB2SQL_EXE --tabs $CDB2_OPTIONS $meta --host $metahost "select count(*) from comdb2_physreps where firstfile is not null" 2>/dev/null)
+        [[ "$cnt" =~ ^[0-9]+$ ]] && [[ "$cnt" -ge 1 ]] && break
+        sleep 3
+        elapsed=$((elapsed + 3))
+    done
+    [[ "$cnt" =~ ^[0-9]+$ ]] && [[ "$cnt" -ge 1 ]] || cleanFailExit "firstfile not auto-populated after live ALTER (waited ${timeout}s, cnt=$cnt)"
+    echo "firstfile auto-populated on $cnt row(s) after live ALTER -- rollout OK"
+    return 0
+}
+
 # rev-cons were decrementing active_appsock_conns without incrementing
 # Verify that there are a sane number of 'concurrent_connections' in comdb2_metrics
 function verify_connection_count
@@ -2318,15 +2582,18 @@ function test_sp_no_readonly
 trap - INT EXIT
 
 # 1. Setup replication metadata cluster
-REPL_META_DBNAME=${TESTCASE}_${TESTID}_META
+#
+# Db names must be lower case: a db canonicalizes its name to lower case
+# (cdb2_open, init()) and physrep matches it in its config tables/machine cache.
+REPL_META_DBNAME=${TESTCASE}_${TESTID}_meta
 REPL_META_DBDIR=${DBDIR}/${REPL_META_DBNAME}
 REPL_META_HOST=""
 
-REPL_ALTMETA_DBNAME=${TESTCASE}_${TESTID}_ALTMETA
+REPL_ALTMETA_DBNAME=${TESTCASE}_${TESTID}_altmeta
 REPL_ALTMETA_DBDIR=${DBDIR}/${REPL_ALTMETA_DBNAME}
 REPL_ALTMETA_HOST=""
 
-REPL_ALTMETA_DBNAME2=${TESTCASE}_${TESTID}_ALTMETA2
+REPL_ALTMETA_DBNAME2=${TESTCASE}_${TESTID}_altmeta2
 REPL_ALTMETA_DBDIR2=${DBDIR}/${REPL_ALTMETA_DBNAME2}
 REPL_ALTMETA_HOST2=""
 
@@ -2383,17 +2650,17 @@ if [[ "$NOSOURCE" == "1" ]]; then
 fi
 
 # 3. Setup physical replication cluster (nodes share same hosts as the source cluster)
-REPL_CLUS_DBNAME=${TESTCASE}_${TESTID}_CLUS
+REPL_CLUS_DBNAME=${TESTCASE}_${TESTID}_clus
 REPL_CLUS_DBDIR=${DBDIR}/${REPL_CLUS_DBNAME}
 REPL_CLUS_HOST=${REPL_META_HOST}
 setup_physrep_cluster ${REPL_CLUS_DBNAME} ${REPL_CLUS_DBDIR} ${SOURCE_DBNAME} ${SOURCE_HOST} ${SOURCE_DBDIR} ${REPL_META_DBNAME} ${REPL_META_HOST} ${REPL_META_DBDIR} ${REPL_ALTMETA_DBNAME} ${REPL_ALTMETA_HOST} ${REPL_ALTMETA_DBDIR} ${REPL_ALTMETA_DBNAME2} ${REPL_ALTMETA_HOST2} ${REPL_ALTMETA_DBDIR2}
 
 # 4. Setup physical replicants
-REPL_DBNAME_PREFIX=${TESTCASE}_${TESTID}_REPL
+REPL_DBNAME_PREFIX=${TESTCASE}_${TESTID}_repl
 REPL_ALT_HOST=$first
 REPL_DBDIR_PREFIX=${DBDIR}/${REPL_DBNAME_PREFIX}
 
-REPL_ALT_DBNAME=${REPL_DBNAME_PREFIX}_${TESTID}_${REPL_ALT_HOST}_ALT
+REPL_ALT_DBNAME=${REPL_DBNAME_PREFIX}_${TESTID}_${REPL_ALT_HOST}_alt
 REPL_ALT_DBDIR=${REPL_DBDIR_PREFIX}/${REPL_ALT_DBNAME}
 REPL_ALT_PIDFILE=${REPL_ALT_DBDIR}/${REPL_ALT_DBNAME}.pid
 
@@ -3280,6 +3547,23 @@ function run_tests
     phys_rep_nomatch ${REPL_ALTMETA_DBNAME} ${REPL_ALTMETA_HOST}
     testcase_finish $testcase
 
+    testcase="phys_rep_verify_tunable_defaults"
+    testcase_preamble $testcase
+    phys_rep_verify_tunable_defaults
+    testcase_finish $testcase
+
+    # Run before verify_log_cursor_gen, which downgrades the source master and
+    # so provokes real (non-skippable) truncations.
+    testcase="physrep_skip_noop_truncation_test"
+    testcase_preamble $testcase
+    physrep_skip_noop_truncation_test
+    testcase_finish $testcase
+
+    testcase="physrep_gen_guard_test"
+    testcase_preamble $testcase
+    physrep_gen_guard_test
+    testcase_finish $testcase
+
     testcase="tranlog_timeout"
     testcase_preamble $testcase
     tranlog_timeout
@@ -3466,6 +3750,12 @@ function run_tests
     testcase="bulkimport"
     testcase_preamble $testcase
     test_bulkimport
+    testcase_finish $testcase
+
+    # Run last: mutates tunables and the metadb schema (full rollout sequence).
+    testcase="phys_rep_firstfile_rollout"
+    testcase_preamble $testcase
+    phys_rep_firstfile_rollout
     testcase_finish $testcase
 }
 

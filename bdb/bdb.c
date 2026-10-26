@@ -240,34 +240,19 @@ void bdb_get_txn_stats(bdb_state_type *bdb_state, int64_t *active,
     free(txn_stats);
 }
 
-void bdb_get_cache_stats(bdb_state_type *bdb_state, uint64_t *hits,
-                         uint64_t *misses, uint64_t *reads, uint64_t *writes,
-                         uint64_t *thits, uint64_t *tmisses)
+/* Buffer-pool hit/miss statistics for the temp-table environment (a separate
+   mpool from the main database).  Main buffer-pool counters come from
+   bdb_get_bpool_counters(). */
+void bdb_get_temp_cache_stats(bdb_state_type *bdb_state, uint64_t *thits, uint64_t *tmisses)
 {
     DB_MPOOL_STAT *mpool_stats;
 
-    BDB_READLOCK("bdb_get_cache_stats");
-    bdb_state->dbenv->memp_stat(bdb_state->dbenv, &mpool_stats, NULL,
-                                DB_STAT_MINIMAL);
-
-    /* We find leaf pages only a more useful metric. */
-    if (hits)
-        *hits = mpool_stats->st_cache_lhit;
-    if (misses)
-        *misses = mpool_stats->st_cache_lmiss;
-    if (reads)
-        *reads = mpool_stats->st_page_in;
-    if (writes)
-        *writes = mpool_stats->st_page_out;
-
-    free(mpool_stats);
-
+    BDB_READLOCK("bdb_get_temp_cache_stats");
     bdb_temp_table_stat(bdb_state, &mpool_stats);
     if (thits)
         *thits = mpool_stats->st_cache_hit;
     if (tmisses)
         *tmisses = mpool_stats->st_cache_miss;
-
     BDB_RELLOCK();
 
     free(mpool_stats);
@@ -713,6 +698,41 @@ void bdb_reset_thread_stats(void)
 const struct berkdb_thread_stats *bdb_get_thread_stats(void)
 {
     return (const struct berkdb_thread_stats *)bb_berkdb_get_thread_stats();
+}
+
+/* The bdb-level counts[] and the berkdb-level one are the same array. */
+BB_COMPILE_TIME_ASSERT(bdb_fingerprint_rtstats_ncounts,
+                       BDB_FINGERPRINT_RTSTATS_NCOUNTS == BB_BERKDB_FP_RTSTATS_NCOUNTS);
+
+void bdb_fingerprint_rtstats_set(const unsigned char *fingerprint, size_t fplen, int has_main_entry)
+{
+    bb_berkdb_fingerprint_rtstats_set(fingerprint, fplen, has_main_entry);
+}
+
+void bdb_fingerprint_rtstats_set_write(const unsigned char *fingerprint, size_t fplen, int has_main_entry)
+{
+    bb_berkdb_fingerprint_rtstats_set_write(fingerprint, fplen, has_main_entry);
+}
+
+void bdb_fingerprint_rtstats_set_apply(const unsigned char *fingerprint, size_t fplen, int has_main_entry)
+{
+    bb_berkdb_fingerprint_rtstats_set_apply(fingerprint, fplen, has_main_entry);
+}
+
+void bdb_fingerprint_rtstats_clear(void)
+{
+    bb_berkdb_fingerprint_rtstats_clear();
+}
+
+int bdb_fingerprint_rtstats_get(const unsigned char *fingerprint, size_t fplen,
+                                uint64_t counts[BDB_FINGERPRINT_RTSTATS_NCOUNTS])
+{
+    return bb_berkdb_fingerprint_rtstats_get(fingerprint, fplen, counts);
+}
+
+void bdb_fingerprint_rtstats_foreach(bdb_fingerprint_rtstats_enum_fn fn, void *arg)
+{
+    bb_berkdb_fingerprint_rtstats_foreach((bb_berkdb_fingerprint_rtstats_enum_fn)fn, arg);
 }
 
 /* Call this any time to get process wide stats (which get updated locklessly)

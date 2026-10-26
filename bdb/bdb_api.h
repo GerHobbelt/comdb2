@@ -1264,9 +1264,7 @@ void bdb_temp_table_reset_datapointers(struct temp_cursor *cur);
 
 void *bdb_temp_table_get_cur(struct temp_cursor *skippy);
 
-void bdb_get_cache_stats(bdb_state_type *bdb_state, uint64_t *hits,
-                         uint64_t *misses, uint64_t *reads, uint64_t *writes,
-                         uint64_t *thits, uint64_t *tmisses);
+void bdb_get_temp_cache_stats(bdb_state_type *bdb_state, uint64_t *thits, uint64_t *tmisses);
 
 void bdb_stripe_get(bdb_state_type *bdb_state);
 void bdb_stripe_done(bdb_state_type *bdb_state);
@@ -1373,6 +1371,29 @@ extern int gbl_bb_berkdb_enable_shalloc_timing;
 void bdb_reset_thread_stats(void);
 const struct berkdb_thread_stats *bdb_get_thread_stats(void);
 const struct berkdb_thread_stats *bdb_get_process_stats(void);
+
+/* Must match FINGERPRINTSZ (db/fingerprint.h) and berkdb's FP_RTSTATS_KEYSZ. */
+#define BDB_FINGERPRINTSZ 16
+
+/* counts[] for _get()/_foreach(): (total, disk-I/O subset) pairs for
+ * [0][1] SQL execution, [2][3] master write-apply, [4][5] replicant apply. */
+#define BDB_FINGERPRINT_RTSTATS_NCOUNTS 6
+
+void bdb_fingerprint_rtstats_set(const unsigned char *fingerprint, size_t fplen, int has_main_entry);
+void bdb_fingerprint_rtstats_set_write(const unsigned char *fingerprint, size_t fplen, int has_main_entry);
+void bdb_fingerprint_rtstats_set_apply(const unsigned char *fingerprint, size_t fplen, int has_main_entry);
+void bdb_fingerprint_rtstats_clear(void);
+int bdb_fingerprint_rtstats_get(const unsigned char *fingerprint, size_t fplen,
+                                uint64_t counts[BDB_FINGERPRINT_RTSTATS_NCOUNTS]);
+typedef void (*bdb_fingerprint_rtstats_enum_fn)(const unsigned char *fingerprint, const uint64_t *counts,
+                                                int has_main_entry, void *arg);
+void bdb_fingerprint_rtstats_foreach(bdb_fingerprint_rtstats_enum_fn fn, void *arg);
+
+/* Log the fingerprint so replicants can attribute their apply I/O to it.
+ * Caller gates on gbl_log_fingerprint. */
+extern int gbl_log_fingerprint;
+int bdb_llog_fingerprint_tran(bdb_state_type *bdb_state, tran_type *tran, const unsigned char *fingerprint,
+                              int *bdberr);
 
 /* Format and print the thread stats.  printfn() is a function which accepts
  * a line to print (\n\0 terminated) and a context pointer. Its return value
@@ -2083,8 +2104,8 @@ int bdb_get_lock_counters(bdb_state_type *bdb_state, int64_t *deadlocks,
                           int64_t *deadlock_locks, int64_t *waits,
                           int64_t *requests);
 
-int bdb_get_bpool_counters(bdb_state_type *bdb_state, int64_t *bpool_hits,
-                           int64_t *bpool_misses, int64_t *rw_evicts);
+int bdb_get_bpool_counters(bdb_state_type *bdb_state, int64_t *bpool_hits, int64_t *bpool_misses, int64_t *bpool_lhits,
+                           int64_t *bpool_lmisses, int64_t *page_reads, int64_t *page_writes, int64_t *rw_evicts);
 
 int bdb_master_should_reject(bdb_state_type *bdb_state);
 
@@ -2372,6 +2393,10 @@ void bdb_get_txn_stats(bdb_state_type *bdb_state, int64_t *active,
 
 uint32_t bdb_get_rep_gen(bdb_state_type *bdb_state);
 int bdb_recoverlk_blocked(bdb_state_type *bdb_state);
+/* Take/release the recovery lock in read mode (held by a copy so recovery
+ * cannot rewind pages underneath it; poll bdb_recoverlk_blocked to yield). */
+int bdb_readlock_recovery(bdb_state_type *bdb_state);
+int bdb_unlock_recovery(bdb_state_type *bdb_state);
 
 void send_newmaster(bdb_state_type *bdb_state, int online);
 

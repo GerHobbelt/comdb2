@@ -144,6 +144,9 @@ typedef struct osqlstate {
     uuid_t uuid;             /* session id, take 2 */
     char *tablename;         /* malloc-ed cache of send tablename for usedb */
     int tablenamelen;        /* tablename length */
+    unsigned char last_fingerprint[FINGERPRINTSZ]; /* last fingerprint sent to
+                                                      the master this session */
+    int fingerprint_sent;                          /* set once we've sent an OSQL_FINGERPRINT */
     int sentops;             /* number of operations per statement */
     int tran_ops;            /* actual number of operations for a transaction */
     int replicant_numops; /* total num of ops sent by replicant to master which
@@ -949,6 +952,11 @@ struct sqlclntstate {
     hash_t *ddl_tables;
     hash_t *dml_tables;
     hash_t *ddl_contexts;
+    /* Names introduced as brand-new tables in this transaction (CREATE target
+     * and RENAME target). Used to reject two statements introducing the same
+     * name (e.g. "rename a to c; create c"), which otherwise deadlocks the
+     * abort handler at finalize. */
+    hash_t *ddl_new_tables;
 
     int statement_query_effects;
 
@@ -1356,6 +1364,7 @@ struct connection_info {
     char *common_name; /* common name in the certificate */
     char common_name_str[ub_common_name];
     char *identity;
+    char *pool_name;
 
     /* latched in sqlinterfaces, not returned */ 
     time_t connect_time_int;
@@ -1428,6 +1437,7 @@ void reset_clnt(struct sqlclntstate *, int initial);
 void cleanup_clnt(struct sqlclntstate *);
 void free_client_info(struct sqlclntstate *);
 void free_client_adj_col_names(struct sqlclntstate *);
+void free_partition_string_array(char ***arr, uint32_t nelems);
 void reset_query_effects(struct sqlclntstate *, int, int);
 
 int sqlite_to_ondisk(struct schema *s, const void *inp, int len, void *outp,
@@ -1533,7 +1543,6 @@ void sqlengine_thd_end(struct thdpool *, struct sqlthdstate *);
 #define SQL_POOL_NAMED_MAX_THREADS    (1)
 #define SQL_POOL_LINGER_SECS          (30) /* 30 seconds */
 #define SQL_POOL_DEFLT_MAXQ_OVERRIDE  (500)
-#define SQL_POOL_NAMED_MAXQ_OVERRIDE  (500)
 #define SQL_POOL_MAXQ_AGE_MS          (5 * 60 * 1000) /* 5 minutes */
 #define SQL_POOL_STOP_TIMEOUT_US      (5000000) /* 5 seconds */
 
@@ -1608,6 +1617,8 @@ void restore_thd_cost_and_reset(struct sqlthdstate *thd, Vdbe *pVdbe);
 void clnt_query_cost(struct sqlthdstate *thd, double *pCost, int64_t *pPrepMs);
 
 int clear_fingerprints(int *plans_count);
+int fingerprint_has_main_entry(const unsigned char fingerprint[FINGERPRINTSZ]);
+int fingerprint_is_zero(const unsigned char fingerprint[FINGERPRINTSZ]);
 void calc_fingerprint(const char *zNormSql, size_t *pnNormSql,
                       unsigned char fingerprint[FINGERPRINTSZ]);
 void add_fingerprint(struct sqlclntstate *, sqlite3_stmt *, struct string_ref *, const char *, int64_t, int64_t,

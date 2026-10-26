@@ -94,6 +94,7 @@
 #include <logmsg.h>
 
 #include <build/db_int.h>
+#include <dbinc/db_page.h>
 #include "dbinc/db_swap.h"
 
 #include <dbinc/db_am.h>
@@ -125,7 +126,6 @@ extern struct interned_string *gbl_myhostname_interned;
 extern size_t gbl_blobmem_cap;
 extern int gbl_backup_logfiles;
 struct timeval last_pstack_time;
-extern int gbl_utxnid_log;
 
 #define FILENAMELEN 100
 
@@ -171,6 +171,7 @@ static int close_dbs_flush(bdb_state_type *bdb_state);
 static int bdb_watchdog_test_io_dir(bdb_state_type *bdb_state, char *dir);
 
 int __txn_commit_map_delete_logfile_txns(DB_ENV *, int);
+int __txn_commit_map_enabled(void);
 
 void berkdb_set_recovery(DB_ENV *dbenv);
 void watchdog_set_alarm(int seconds);
@@ -2476,6 +2477,7 @@ static DB_ENV *dbenv_open(bdb_state_type *bdb_state)
     count = 0;
 
     bb_berkdb_thread_stats_init();
+    bb_berkdb_fingerprint_rtstats_init();
     myhost = net_get_mynode(bdb_state->repinfo->netinfo);
 
     if (!is_real_netinfo(bdb_state->repinfo->netinfo) ||
@@ -3916,7 +3918,7 @@ static void delete_log_files_int(bdb_state_type *bdb_state)
             }
 
             /* Delete transactions that committed in this file from the commit LSN map. */
-            if (gbl_utxnid_log) {
+            if (__txn_commit_map_enabled()) {
                 __txn_commit_map_delete_logfile_txns(bdb_state->dbenv, filenum);
             }
 
@@ -4146,6 +4148,58 @@ int calc_pagesize(int initsize, int recsize)
     */
 
     return (initsize >= pagesize) ? initsize : pagesize;
+}
+
+/* Pagesize recorded in this file's meta-page, or 0 if we can't read it. */
+static int ondisk_pagesize(const char *path)
+{
+    uint32_t buf[DBMETASIZE / sizeof(uint32_t)];
+    int fd = open(path, O_RDONLY);
+    if (fd < 0)
+        return 0;
+    ssize_t nr = read(fd, buf, sizeof(buf));
+    Close(fd);
+    if (nr != (ssize_t)sizeof(buf))
+        return 0;
+
+    DBMETA *meta = (DBMETA *)buf;
+    uint32_t magic = meta->magic, pagesize = meta->pagesize;
+    if (magic != DB_BTREEMAGIC && magic != DB_HASHMAGIC && magic != DB_QAMMAGIC) {
+        magic = flibc_intflip(magic);
+        pagesize = flibc_intflip(pagesize);
+        if (magic != DB_BTREEMAGIC && magic != DB_HASHMAGIC && magic != DB_QAMMAGIC)
+            return 0;
+    }
+    return (pagesize >= 512 && pagesize <= 65536) ? (int)pagesize : 0;
+}
+
+/* Shrink a queue we aren't replicating down to its first two pages.  Size must
+   stay a multiple of the file's own pagesize, which is not necessarily the
+   pagesize we would pick for it today -- recovery has already opened the file
+   by the time we get here and will not survive a partial page. */
+static void physrep_truncate_ignored_queue(bdb_state_type *bdb_state, const char *tmpname)
+{
+    char path[PATH_MAX];
+    struct stat st;
+
+    bdb_trans(tmpname, path);
+    if (stat(path, &st) != 0)
+        return;
+
+    int pagesize = ondisk_pagesize(path);
+    if (pagesize <= 0) {
+        logmsg(LOGMSG_WARN, "%s: no meta-page in %s, leaving it alone\n", __func__, path);
+        return;
+    }
+
+    /* Never grow: an extent-based queue's file is just the meta-page. */
+    off_t want = (off_t)pagesize * 2;
+    if (st.st_size <= want)
+        return;
+
+    print(bdb_state, "truncating ignored queue %s to %lld\n", path, (long long)want);
+    if (truncate(path, want) != 0)
+        logmsg(LOGMSG_ERROR, "truncate %s error %d\n", path, errno);
 }
 
 int open_dbs(bdb_state_type *bdb_state, int iammaster, int upgrade, int create, DB_TXN **ptid, uint32_t flags,
@@ -4428,12 +4482,7 @@ deadlock_again:
 
             extern int gbl_physrep_ignore_queues;
             if (gbl_is_physical_replicant && gbl_physrep_ignore_queues) {
-                char new[PATH_MAX];
-                print(bdb_state, "truncating ignored queuedb %s\n", bdb_trans(tmpname, new));
-                rc = truncate(bdb_trans(tmpname, new), pagesize * 2);
-                if (rc != 0) {
-                    logmsg(LOGMSG_ERROR, "truncate %s error %d\n", bdb_trans(tmpname, new), errno);
-                }
+                physrep_truncate_ignored_queue(bdb_state, tmpname);
             }
 
             rc = dbp->set_pagesize(dbp, pagesize);
@@ -4517,13 +4566,10 @@ deadlock_again:
         else
             pagesize = bdb_state->attr->pagesizedta;
 
-        if (gbl_is_physical_replicant && physrep_ignore_table(bdb_state->name)) {
-            char new[PATH_MAX];
-            print(bdb_state, "truncating ignored queue %s\n", bdb_trans(tmpname, new));
-            rc = truncate(bdb_trans(tmpname, new), pagesize * 2);
-            if (rc != 0) {
-                logmsg(LOGMSG_ERROR, "truncate %s error %d\n", bdb_trans(tmpname, new), errno);
-            }
+        extern int gbl_physrep_ignore_legacy_queues;
+        if (gbl_is_physical_replicant &&
+            (physrep_ignore_table(bdb_state->name) || (bdbtype == BDBTYPE_QUEUE && gbl_physrep_ignore_legacy_queues))) {
+            physrep_truncate_ignored_queue(bdb_state, tmpname);
         }
 
         rc = dbp->set_pagesize(dbp, pagesize);
@@ -6041,22 +6087,6 @@ static bdb_state_type *bdb_open_int(int envonly, const char name[], const char d
             iammaster = 1;
         } else
             iammaster = 0;
-
-        if (is_real_netinfo(bdb_state->repinfo->netinfo) && iammaster) {
-
-            logmsg(LOGMSG_USER,
-                   "%s line %d calling rep_start as master with egen %d\n",
-                   __func__, __LINE__, gen);
-            rc = bdb_state->dbenv->rep_start(bdb_state->dbenv, NULL, gen,
-                                             DB_REP_MASTER);
-            if (rc != 0) {
-                logmsg(LOGMSG_ERROR, "rep_start as master failed %d %s\n", rc,
-                        db_strerror(rc));
-            } else {
-                print(bdb_state, "bdb_open_int: started rep as MASTER\n");
-            }
-            defer_commits_for_upgrade(bdb_state, 0, __func__);
-        }
 
         /* we used to blindly set read_write to 1 on startup.  this caused
          * mayhem when we tried stopping unnecessary upgrades -- SJ */

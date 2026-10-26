@@ -38,6 +38,9 @@ struct comdb2_metrics_store {
     int64_t cache_hits;
     int64_t cache_misses;
     double  cache_hit_rate;
+    int64_t leaf_cache_hits;
+    int64_t leaf_cache_misses;
+    double leaf_cache_hit_rate;
     int64_t commits;
     int64_t connections;
     int64_t connection_timeouts;
@@ -115,6 +118,7 @@ struct comdb2_metrics_store {
     int64_t incoherent_slow_skips;
     int64_t inmem_repdb_memory;
     int64_t physrep_metadb_sql_count;
+    int64_t physrep_no_viable_source;
 
     int64_t page_reads;
     int64_t page_writes;
@@ -169,10 +173,16 @@ static struct comdb2_metrics_store stats;
 comdb2_metric gbl_metrics[] = {
     {"cache_hits", "Buffer pool hits", STATISTIC_INTEGER, STATISTIC_COLLECTION_TYPE_CUMULATIVE, &stats.cache_hits,
      NULL},
-    {"cache_misses", "Buffer pool misses", (int64_t)STATISTIC_COLLECTION_TYPE_CUMULATIVE, (int64_t)STATISTIC_INTEGER,
-     &stats.cache_misses, NULL},
+    {"cache_misses", "Buffer pool misses", STATISTIC_INTEGER, STATISTIC_COLLECTION_TYPE_CUMULATIVE, &stats.cache_misses,
+     NULL},
     {"cache_hit_rate", "Buffer pool request hit rate", STATISTIC_DOUBLE, STATISTIC_COLLECTION_TYPE_LATEST,
      &stats.cache_hit_rate, NULL},
+    {"leaf_cache_hits", "Buffer pool leaf-page hits", STATISTIC_INTEGER, STATISTIC_COLLECTION_TYPE_CUMULATIVE,
+     &stats.leaf_cache_hits, NULL},
+    {"leaf_cache_misses", "Buffer pool leaf-page misses", STATISTIC_INTEGER, STATISTIC_COLLECTION_TYPE_CUMULATIVE,
+     &stats.leaf_cache_misses, NULL},
+    {"leaf_cache_hit_rate", "Buffer pool leaf-page request hit rate", STATISTIC_DOUBLE,
+     STATISTIC_COLLECTION_TYPE_LATEST, &stats.leaf_cache_hit_rate, NULL},
     {"commits", "Number of commits", STATISTIC_INTEGER, STATISTIC_COLLECTION_TYPE_CUMULATIVE, &stats.commits, NULL},
     {"concurrent_sql", "Concurrent SQL queries", STATISTIC_DOUBLE, STATISTIC_COLLECTION_TYPE_LATEST,
      &stats.concurrent_sql, NULL},
@@ -324,6 +334,8 @@ comdb2_metric gbl_metrics[] = {
      &stats.inmem_repdb_memory, NULL},
     {"physrep_metadb_sql_count", "Count of SQL statements executed against physrep metadb", STATISTIC_INTEGER,
      STATISTIC_COLLECTION_TYPE_CUMULATIVE, &stats.physrep_metadb_sql_count, NULL},
+    {"physrep_no_viable_source", "This physical replicant found no source retaining logs that cover its LSN",
+     STATISTIC_INTEGER, STATISTIC_COLLECTION_TYPE_LATEST, &stats.physrep_no_viable_source, NULL},
     {"page_reads", "Total page reads", STATISTIC_INTEGER, STATISTIC_COLLECTION_TYPE_CUMULATIVE, &stats.page_reads,
      NULL},
     {"page_writes", "Total page writes", STATISTIC_INTEGER, STATISTIC_COLLECTION_TYPE_CUMULATIVE, &stats.page_writes,
@@ -450,6 +462,7 @@ extern int64_t gbl_not_durable_commit_count;
 extern int64_t gbl_incoherent_slow_skips;
 extern int64_t gbl_inmem_repdb_memory;
 extern int64_t gbl_physrep_metadb_sql_count;
+extern int gbl_physrep_no_viable_source;
 
 static void update_sqllogfill_metrics()
 {
@@ -584,8 +597,8 @@ int refresh_metrics(void)
         return 1;
     }
 
-    rc = bdb_get_bpool_counters(thedb->bdb_env, &stats.cache_hits,
-                                &stats.cache_misses, &stats.rw_evicts);
+    rc = bdb_get_bpool_counters(thedb->bdb_env, &stats.cache_hits, &stats.cache_misses, &stats.leaf_cache_hits,
+                                &stats.leaf_cache_misses, NULL, NULL, &stats.rw_evicts);
     if (rc) {
         logmsg(LOGMSG_ERROR, "failed to refresh statistics (%s:%d)\n", __FILE__,
                __LINE__);
@@ -604,10 +617,11 @@ int refresh_metrics(void)
     int64_t total_reqs = stats.sql_count + stats.nonsql;
     stats.connection_to_sql_ratio = (total_reqs > 0) ? (stats.connections/(double)total_reqs) : 0;
 
-    /* cache hit rate */
-    uint64_t hits, misses;
-    bdb_get_cache_stats(thedb->bdb_env, &hits, &misses, NULL, NULL, NULL, NULL);
-    stats.cache_hit_rate = 100 * ((double) hits / ((double) hits + (double) misses));
+    /* cache hit rate (total) and leaf-page hit rate */
+    int64_t th = stats.cache_hits, tm = stats.cache_misses;
+    stats.cache_hit_rate = (th + tm) ? 100 * ((double)th / ((double)th + (double)tm)) : 100.0;
+    int64_t lh = stats.leaf_cache_hits, lm = stats.leaf_cache_misses;
+    stats.leaf_cache_hit_rate = (lh + lm) ? 100 * ((double)lh / ((double)lh + (double)lm)) : 100.0;
 
     stats.memory_ulimit = 0;
     stats.memory_usage = 0;
@@ -664,6 +678,7 @@ int refresh_metrics(void)
     stats.incoherent_slow_skips = gbl_incoherent_slow_skips;
     stats.inmem_repdb_memory = gbl_inmem_repdb_memory;
     stats.physrep_metadb_sql_count = gbl_physrep_metadb_sql_count;
+    stats.physrep_no_viable_source = gbl_physrep_no_viable_source;
     struct global_stats gstats = {0};
 
     global_request_stats(&gstats);

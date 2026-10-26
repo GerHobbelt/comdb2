@@ -168,9 +168,8 @@ REGISTER_TUNABLE("crc32c",
                  NULL, NULL);
 REGISTER_TUNABLE("create_dba_user",
                  "Automatically create 'dba' user if it does not exist already "
-                 "(Default: on)",
-                 TUNABLE_BOOLEAN, &gbl_create_dba_user, READONLY | NOARG, NULL,
-                 NULL, NULL, NULL);
+                 "(Default: off)",
+                 TUNABLE_BOOLEAN, &gbl_create_dba_user, READONLY | NOARG, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("create_default_user",
                  "Automatically create 'default' user when authentication is "
                  "enabled. (Default: off)",
@@ -504,6 +503,16 @@ REGISTER_TUNABLE("enable_serial_isolation",
                  "the database. (Default: off)",
                  TUNABLE_BOOLEAN, &gbl_serializable, NOARG | READONLY, NULL, NULL, NULL,
                  NULL);
+REGISTER_TUNABLE("enable_snapshot_isolation",
+                 "Enable to allow SNAPSHOT level transactions to run against "
+                 "the database. (Default: on)",
+                 TUNABLE_BOOLEAN, &gbl_snapshot_isolation, NOARG | READONLY | READEARLY, NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("disable_snapshot_isolation",
+                 "Disable SNAPSHOT and SERIALIZABLE level transactions.  This also stops "
+                 "us from maintaining the commit-LSN (utxnid) map, reducing the memory "
+                 "footprint of nodes which never serve snapshot queries. (Default: off)",
+                 TUNABLE_BOOLEAN, &gbl_snapshot_isolation, INVERSE_VALUE | NOARG | READONLY | READEARLY, NULL, NULL,
+                 NULL, NULL);
 REGISTER_TUNABLE("use_current_lsn_for_non_snapshot",
                  "comdb2_snapshot_lsn provide current LSN if not using snapshot isolation. (Default: off)",
                  TUNABLE_BOOLEAN, &gbl_use_current_lsn_for_non_snapshot, INTERNAL | EXPERIMENTAL, NULL, NULL, NULL,
@@ -1360,8 +1369,17 @@ REGISTER_TUNABLE("debug.omit_dta_write", "Deliberately corrupt insertion randoml
                  &gbl_debug_omit_dta_write, INTERNAL, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("debug.omit_idx_write", "Deliberately corrupt insertion randomly to debug db_verify", TUNABLE_BOOLEAN,
                  &gbl_debug_omit_idx_write, INTERNAL, NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("debug.ix_addk_nomaster",
+                 "Fail this many subsequent key adds with ERR_NOMASTER, as if downgraded mid-transaction",
+                 TUNABLE_INTEGER, &gbl_debug_ix_addk_nomaster, INTERNAL, NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("debug.ix_addk_nomaster_skip", "Let this many key adds through before debug.ix_addk_nomaster kicks in",
+                 TUNABLE_INTEGER, &gbl_debug_ix_addk_nomaster_skip, INTERNAL, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("debug.omit_blob_write", "Deliberately corrupt insertion randomly to debug db_verify", TUNABLE_BOOLEAN,
                  &gbl_debug_omit_blob_write, INTERNAL, NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("debug.pack_fail_size",
+                 "Make bdb_pack() fail for records of at least this many bytes, as if the allocation had failed. "
+                 "0 disables. (Default: 0)",
+                 TUNABLE_INTEGER, &gbl_debug_pack_fail_size, INTERNAL, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("debug.skip_constraintscheck_on_insert",
                  "Deliberately allow insertion without constraint check to debug db_verify", TUNABLE_BOOLEAN,
                  &gbl_debug_skip_constraintscheck_on_insert, INTERNAL, NULL, NULL, NULL, NULL);
@@ -1744,6 +1762,22 @@ REGISTER_TUNABLE("osql_send_startgen",
                  TUNABLE_BOOLEAN, &gbl_osql_send_startgen,
                  EXPERIMENTAL | INTERNAL, NULL, NULL, NULL, NULL);
 
+REGISTER_TUNABLE("osql_send_fingerprint",
+                 "Send SQL fingerprint in the osql stream so the master can "
+                 "attribute write-apply page-in I/O to it. Keep off until the "
+                 "whole cluster is upgraded. (Default: off)",
+                 TUNABLE_BOOLEAN, &gbl_osql_send_fingerprint, EXPERIMENTAL | INTERNAL, NULL, NULL, NULL, NULL);
+
+REGISTER_TUNABLE("log_fingerprint",
+                 "Master logs the SQL fingerprint it received in the osql "
+                 "stream, so replicants can attribute the page-in I/O they do "
+                 "applying the transaction to it. Requires "
+                 "osql_send_fingerprint. Keep off until the whole cluster is "
+                 "upgraded -- a replicant that does not know the record type "
+                 "aborts -- and turn it off before downgrading any node. "
+                 "(Default: off)",
+                 TUNABLE_BOOLEAN, &gbl_log_fingerprint, EXPERIMENTAL | INTERNAL, NULL, NULL, NULL, NULL);
+
 REGISTER_TUNABLE("client_heartbeat_ms",
                  "Number of milliseconds between client api heartbeats.  "
                  "(Default: 100)",
@@ -1900,8 +1934,22 @@ REGISTER_TUNABLE("debug_fake_rte_failure", "Fake rte failures in connect-remote-
                  &gbl_debug_fake_rte_failure, EXPERIMENTAL | INTERNAL, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("physrep_i_am_metadb", "I am physical replication metadb (Default: off)",
                  TUNABLE_BOOLEAN, &gbl_physrep_i_am_metadb, NOARG, NULL, NULL, NULL, NULL);
-REGISTER_TUNABLE("physrep_keepalive_v2", "Use version 2 of keepalive which includes first lsn. (Default: off)",
+REGISTER_TUNABLE("physrep_keepalive_v2",
+                 "Use version 2 of keepalive which also reports the oldest (first) lsn. Enable only after the metadb "
+                 "comdb2_physreps table has a firstfile column and the fleet is upgraded. (Default: off)",
                  TUNABLE_BOOLEAN, &gbl_physrep_keepalive_v2, 0, NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("physrep_verify_source_range",
+                 "Physrep verifies a candidate source's live log range covers its LSN before connecting. Schema-"
+                 "independent (queries the source directly); no compatibility concerns. (Default: on)",
+                 TUNABLE_BOOLEAN, &gbl_physrep_verify_source_range, 0, NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("physrep_skip_noop_truncation",
+                 "Skip the physrep rewind when the source already matches our end-of-log, i.e. when there is nothing "
+                 "to unwind. (Default: on)",
+                 TUNABLE_BOOLEAN, &gbl_physrep_skip_noop_truncation, 0, NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("physrep_no_source_alarm_threshold",
+                 "Consecutive no-viable-source registration cycles before physrep latches the "
+                 "gbl_physrep_no_viable_source flag and logs 'PHYSREP NO VIABLE SOURCE'. (Default: 10)",
+                 TUNABLE_INTEGER, &gbl_physrep_no_source_alarm_threshold, 0, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("physrep_keepalive_freq_sec",
                  "Periodically send lsn to source node after this interval. (Default: 60)", TUNABLE_INTEGER,
                  &gbl_physrep_keepalive_freq_sec, 0, NULL, NULL, NULL, NULL);
@@ -1942,6 +1990,8 @@ REGISTER_TUNABLE("query_comdb2db_for_absent_physrep_source_dbnum",
                  &gbl_query_comdb2db_for_absent_physrep_source_dbnum, INTERNAL, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("physrep_ignore_queues", "Don't replicate queues.", TUNABLE_BOOLEAN, &gbl_physrep_ignore_queues,
                  READONLY, NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("physrep_ignore_legacy_queues", "Don't replicate legacy queues.", TUNABLE_BOOLEAN,
+                 &gbl_physrep_ignore_legacy_queues, READONLY, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("physrep_filter_by_class", "Filter physrep replication by class. (Default: on)", TUNABLE_BOOLEAN,
                  &gbl_physrep_filter_by_class, 0, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("physrep_max_rollback", "Maximum logs physrep can rollback. (Default: 0)", TUNABLE_INTEGER,
@@ -2101,6 +2151,9 @@ REGISTER_TUNABLE("stack_string_refs", "Acquire a cheapstack for every string-ref
 
 REGISTER_TUNABLE("abort_on_dangling_string_refs", "Abort-on-exit on dangling stringrefs.  (Default: off)",
                  TUNABLE_BOOLEAN, &gbl_abort_on_dangling_stringrefs, 0, NULL, NULL, NULL, NULL);
+
+REGISTER_TUNABLE("abort_on_stalled_exit", "Core-dump if the clean-exit alarm fires.  (Default: on)", TUNABLE_BOOLEAN,
+                 &gbl_abort_on_stalled_exit, NOARG, NULL, NULL, NULL, NULL);
 
 REGISTER_TUNABLE("msgwaittime", "Network timeout for pushnext & queue changes.  (Default: 10000)", TUNABLE_INTEGER,
                  &gbl_msgwaittime, 0, NULL, NULL, NULL, NULL);
@@ -2616,6 +2669,10 @@ REGISTER_TUNABLE(
     "partition_retroactively_start",
     "Block any retroactively time partitioning if start is earlier that that many hours in the future (Default: 24)",
     TUNABLE_INTEGER, &gbl_retro_tpt_start, 0, NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("debug_retro_resume_fail_shard",
+                 "Test only: fail reopening a shard while resuming a retroactively time partitioning, to exercise the "
+                 "schema change unwind (Default: OFF)",
+                 TUNABLE_BOOLEAN, &gbl_debug_retro_resume_fail_shard, EXPERIMENTAL | INTERNAL, NULL, NULL, NULL, NULL);
 
 REGISTER_TUNABLE("dohsql_joins", "Enable to support joins in parallel sql execution (default: on)", TUNABLE_BOOLEAN,
                  &gbl_dohsql_joins, 0, NULL, NULL, NULL, NULL);
@@ -2707,6 +2764,6 @@ REGISTER_TUNABLE("rep_verify_peer_hostname",
                  "address resolves (forward-confirmed reverse DNS) to the "
                  "hostname the peer claims in its connect message. Disable "
                  "only in environments without reliable reverse DNS. "
-                 "(Default: on)",
+                 "(Default: off)",
                  TUNABLE_BOOLEAN, &gbl_rep_verify_peer_hostname, 0, NULL, NULL, NULL, NULL);
 #endif /* _DB_TUNABLES_H */

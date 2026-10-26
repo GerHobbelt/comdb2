@@ -1148,6 +1148,8 @@ static void donate_stmt(SP sp, dbstmt_t *dbstmt)
     sqlite3_stmt *stmt = dbstmt->stmt;
     if (stmt == NULL) return;
 
+    bdb_fingerprint_rtstats_clear();
+
     if (!gbl_enable_sql_stmt_caching || !dbstmt->rec) {
         sqlite3_finalize(stmt);
     } else {
@@ -1178,6 +1180,19 @@ static void lua_end_all_step(struct sqlclntstate *, SP);
 static int lua_get_prepare_flags();
 static int lua_prepare_sql(SP, const char *sql, sqlite3_stmt **);
 static int lua_prepare_sql_with_temp_ddl(SP, const char *sql, sqlite3_stmt **);
+
+/*
+** Finalize a prepared statement from a Lua context. Clears this thread's
+** fingerprint runtime-stats TLS slot (armed at prepare time) before
+** finalizing, so page-ins from later work aren't misattributed to the
+** finalized statement's fingerprint. Keeping clear+finalize together means a
+** new finalize call site can't forget the clear.
+*/
+static void lua_finalize_sql(sqlite3_stmt *stmt)
+{
+    bdb_fingerprint_rtstats_clear();
+    sqlite3_finalize(stmt);
+}
 
 /*
 ** Lua stack:
@@ -1252,7 +1267,7 @@ static struct sp_tmptbl *create_temp_table(Lua lua, const char **name)
     }
     lua_end_step(sp->clnt, sp, stmt);
     set_tmptbl(NULL);
-    sqlite3_finalize(stmt);
+    lua_finalize_sql(stmt);
 
     if (rc == SQLITE_DONE) {
         return tmptbl;
@@ -2364,7 +2379,7 @@ out:if (rc) {
         sql_check_errors(sp->clnt, sqldb, stmt, &errstr);
         luabb_error(lua, sp, errstr);
     }
-    sqlite3_finalize(stmt);
+    lua_finalize_sql(stmt);
     lua_pushinteger(lua, rc);
     return 1;
 }
@@ -2419,7 +2434,7 @@ static int dbtable_copyfrom(Lua lua)
     }
     lua_end_step(sp->clnt, sp, stmt);
 
-    sqlite3_finalize(stmt);
+    lua_finalize_sql(stmt);
 
     lua_pushinteger(lua, 0); /* Success return code. */
     return 1;
@@ -3002,7 +3017,7 @@ static void drop_temp_tables(SP sp)
         do {
             rc = sqlite3_step(stmt);
         } while (rc == SQLITE_ROW);
-        sqlite3_finalize(stmt);
+        lua_finalize_sql(stmt);
         if (rc != SQLITE_DONE) {
             expire = 1;
             logmsg(LOGMSG_FATAL, "sqlite3_step rc:%d sql:%s\n", rc, drop_sql);
@@ -3653,8 +3668,9 @@ int db_csvcopy(Lua lua)
 done:
     if (csv.z)
         free(csv.z);
-    if (stmt)
-        sqlite3_finalize(stmt);
+    if (stmt) {
+        lua_finalize_sql(stmt);
+    }
     if (fp)
         fclose(fp);
     if (rc == 0)
@@ -6661,7 +6677,7 @@ static void clone_temp_tables(SP sp)
         sqlite3_stmt *stmt;
         lua_prepare_sql_with_temp_ddl(sp, strbuf_buf(sql), &stmt);
         clone_temp_table(stmt, &tmp->tbl);
-        sqlite3_finalize(stmt);
+        lua_finalize_sql(stmt);
         sp->clnt->skip_peer_chk = 0;
         strbuf_free(sql);
     }
@@ -6988,11 +7004,15 @@ static int exec_thread_int(struct sqlthdstate *thd, struct sqlclntstate *clnt)
     SP sp = clnt->sp;
     sp->thd = thd;
     Lua L = sp->lua;
-    clone_temp_tables(sp);
-    int args = lua_gettop(L) - 1;
     int rc;
     char *err = NULL;
     if ((rc = begin_sp(clnt, &err)) != 0) return rc;
+    /* Clone inside the implicit transaction: begin_sp populates the modsnap
+       state for a snapshot client, which these prepares need in order to
+       open cursors (e.g. sqlite schema init reading sqlite_stat1). */
+    clone_temp_tables(sp);
+    /* Count args after the clone: it can leave values on the lua stack. */
+    int args = lua_gettop(L) - 1;
     if ((rc = run_sp(clnt, args, &err)) != 0) return rc;
     return commit_sp(L, &err);
 }

@@ -1181,6 +1181,7 @@ static int apply_changes(struct ireq *iq, blocksql_tran_t *tran, void *iq_tran,
 
     if (iq->vfy_idx_track) {
         hash_clear(iq->vfy_idx_hash);
+        iq->dup_key_insert = 0;
     }
 
     /* create a cursor */
@@ -1208,6 +1209,10 @@ static int apply_changes(struct ireq *iq, blocksql_tran_t *tran, void *iq_tran,
     /* go through the complete list and apply all the changes */
     out_rc = process_this_session(iq, iq_tran, iq->sorese, &bdberr, nops, err,
                                   dbc, dbc_ins, func);
+
+    /* Disarm: this pooled thread must not bill later work to the session's
+     * fingerprint. */
+    bdb_fingerprint_rtstats_clear();
 
     Pthread_mutex_unlock(&tran->store_mtx);
 
@@ -1591,6 +1596,11 @@ void *resume_sc_multiddl_txn_finalize(void *p)
     osql_postcommit_handle(iq);
     bdb_thread_event(thedb->bdb_env, BDBTHR_EVENT_DONE);
 
+    /* the callback above freed every schema change and cleared sc_pending,
+     * so nothing refers to this fake ireq anymore
+     */
+    free(iq);
+
     return NULL;
 
 abort_sc:
@@ -1613,6 +1623,11 @@ abort_sc:
 
     osql_postabort_handle(iq);
     bdb_thread_event(thedb->bdb_env, BDBTHR_EVENT_DONE);
+
+    /* same as the commit path: the abort callback freed the schema changes,
+     * this fake ireq is ours to release
+     */
+    free(iq);
 
     return NULL;
 }
@@ -1668,10 +1683,16 @@ int resume_sc_multiddl_txn(sc_list_t *scl)
      *
      */
     rc = bplog_schemachange_run(iq, scl->uuid, &scs);
-    if (rc) {
+    if (rc && !iq->sc_pending) {
+        /* nothing got started, there is nothing to unwind */
+        logmsg(LOGMSG_ERROR, "%s uuid %s failed to start, rc %d\n", __func__, us, rc);
         free(iq);
         return -1;
     }
+    /* if some of them did start, the finalize thread has to run: it checks
+     * sc_rc for each schema change and backs the whole set out.  Return 0 so
+     * that the remaining sc lists still get resumed.
+     */
 
     pthread_t tid;
     Pthread_create(&tid, &gbl_pthread_attr_detached,
