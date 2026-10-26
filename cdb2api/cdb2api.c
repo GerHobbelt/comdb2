@@ -241,7 +241,11 @@ static int local_connection_cache_check_pid_envvar = 0;
 
 static int connection_cache_entries = 0;
 
+#ifdef CDB2API_AMALGAMATION
+static int cdb2_use_ftruncate = 0;
+#else
 int cdb2_use_ftruncate = 0;
+#endif
 static int cdb2_use_ftruncate_set_from_env = 0;
 static int cdb2_use_env_vars = 1;
 static int cdb2_install_set_from_env = 0;
@@ -250,8 +254,8 @@ TAILQ_HEAD(local_connection_cache_list, local_cached_connection);
 
 /* owner of the in-proc connection cache */
 static pid_t local_connection_cache_owner_pid;
-struct local_connection_cache_list local_connection_cache;
-struct local_connection_cache_list free_local_connection_cache;
+static struct local_connection_cache_list local_connection_cache;
+static struct local_connection_cache_list free_local_connection_cache;
 typedef struct local_connection_cache_list local_connection_cache_list;
 
 static int cdb2cfg_override = 0;
@@ -490,21 +494,30 @@ extern void CDB2_UNINSTALL_LIBS(const char *);
 #endif
 void (*cdb2_uninstall)(const char *) = CDB2_UNINSTALL_LIBS;
 
-#ifndef CDB2_IDENTITY_CALLBACKS
-    struct cdb2_identity *identity_cb = NULL;
+#ifdef CDB2API_SERVER // identity_cb is non-static, because simpleauth needs to set it
+#   ifdef CDB2_IDENTITY_CALLBACKS
+        extern struct cdb2_identity CDB2_IDENTITY_CALLBACKS;
+        struct cdb2_identity *identity_cb = &CDB2_IDENTITY_CALLBACKS;
+#   else
+        struct cdb2_identity *identity_cb = NULL;
+#   endif
 #else
-    extern struct cdb2_identity CDB2_IDENTITY_CALLBACKS;
-    struct cdb2_identity *identity_cb = &CDB2_IDENTITY_CALLBACKS;
+#   ifdef CDB2_IDENTITY_CALLBACKS
+        extern struct cdb2_identity CDB2_IDENTITY_CALLBACKS;
+        static struct cdb2_identity *identity_cb = &CDB2_IDENTITY_CALLBACKS;
+#   else
+        static struct cdb2_identity *identity_cb = NULL;
+#   endif
 #endif
 
-#ifndef CDB2_PUBLISH_EVENT_CALLBACKS
-    struct cdb2_publish_event *publish_event_cb = NULL;
-#else
+#if defined(CDB2API_SERVER) || !defined(CDB2_PUBLISH_EVENT_CALLBACKS) || !defined(CDB2API_TEST)
+    static struct cdb2_publish_event *publish_event_cb = NULL;
+#elif defined(CDB2_PUBLISH_EVENT_CALLBACKS)
     extern struct cdb2_publish_event CDB2_PUBLISH_EVENT_CALLBACKS;
-    struct cdb2_publish_event *publish_event_cb = &CDB2_PUBLISH_EVENT_CALLBACKS;
+    static struct cdb2_publish_event *publish_event_cb = &CDB2_PUBLISH_EVENT_CALLBACKS;
 #endif
 
-pthread_mutex_t cdb2_sockpool_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t cdb2_sockpool_mutex = PTHREAD_MUTEX_INITIALIZER;
 #define MAX_SOCKPOOL_FDS 8
 
 #include <netdb.h>
@@ -790,9 +803,9 @@ static void process_env_vars(void)
     process_env_var_int("COMDB2_CONFIG_MAX_LOCAL_CONNECTION_CACHE_AGE", &max_local_connection_cache_age,
                         &max_local_connection_cache_age_envvar);
     process_env_var_str_on_off("COMDB2_CONFIG_LOCAL_CONNECTION_CACHE_USE_SBUF", &local_connection_cache_use_sbuf,
-                              &local_connection_cache_use_sbuf_envvar);
+                               &local_connection_cache_use_sbuf_envvar);
     process_env_var_str_on_off("COMDB2_CONFIG_LOCAL_CONNECTION_CACHE_CHECK_PID", &local_connection_cache_check_pid,
-                              &local_connection_cache_check_pid_envvar);
+                               &local_connection_cache_check_pid_envvar);
     process_env_var_str_on_off("COMDB2_CONFIG_USE_ENV_VARS", &cdb2_use_env_vars, 0);
 
     if (cdb2_use_env_vars) {
@@ -4317,41 +4330,11 @@ retry:
     if (hdr.type == RESPONSE_HEADER__SQL_RESPONSE_TRACE) {
         CDB2SQLRESPONSE *response =
             cdb2__sqlresponse__unpack(NULL, hdr.length, *buf);
-        if (response->response_type == RESPONSE_TYPE__SP_TRACE) {
+        if (response && response->response_type == RESPONSE_TYPE__SP_TRACE) {
             fprintf(stdout, "%s\n", response->info_string);
+        }
+        if (response) {
             cdb2__sqlresponse__free_unpacked(response, NULL);
-        } else {
-            fprintf(stdout, "%s", response->info_string);
-            cdb2__sqlresponse__free_unpacked(response, NULL);
-            char cmd[250];
-            if (fgets(cmd, 250, stdin) == NULL ||
-                strncasecmp(cmd, "quit", 4) == 0) {
-                /* don't exit program, just quit sp in the middle
-                   finish should be used to quit debugger and run sp till end */
-                rc = -1;
-                goto after_callback;
-            }
-            CDB2QUERY query = CDB2__QUERY__INIT;
-            query.spcmd = cmd;
-            int loc_len = cdb2__query__get_packed_size(&query);
-            unsigned char *locbuf = malloc(loc_len + 1);
-
-            cdb2__query__pack(&query, locbuf);
-
-            struct newsqlheader hdr = {.type =
-                                           ntohl(CDB2_REQUEST_TYPE__CDB2QUERY),
-                                       .compression = ntohl(0),
-                                       .length = ntohl(loc_len)};
-
-            cdb2buf_write((char *)&hdr, sizeof(hdr), hndl->sb);
-            cdb2buf_write((char *)locbuf, loc_len, hndl->sb);
-
-            int rc = cdb2buf_flush(hndl->sb);
-            free(locbuf);
-            if (rc < 0) {
-                rc = -1;
-                goto after_callback;
-            }
         }
         debugprint("- going to retry\n");
         if (hndl->retry_clbk) {
@@ -4730,7 +4713,12 @@ static int cdb2_send_query(cdb2_hndl_tp *hndl, cdb2_hndl_tp *event_hndl, COMDB2B
         if (cdb2_non_threaded_identity)
             flags |= CDB2_NON_THREADED_IDENTITY;
         id_blob = identity_cb->getIdentity(hndl, flags);
-        if (id_blob && id_blob->data.data) {
+        if (!id_blob) {
+            sprintf(hndl->errstr, "%s: IAM identity creation failed", __func__);
+            rc = -1;
+            goto after_callback;
+        }
+        if (id_blob->data.data) {
             sqlquery.identity = id_blob;
         }
     }
@@ -6234,8 +6222,14 @@ retry_queries:
         hndl->max_retries = hndl->num_hosts * 3;
     }
 
-    if ((retries_done > 1) && ((retries_done > hndl->max_retries) || (is_api_call_timedout(hndl)))) {
-        sprintf(hndl->errstr, "%s: Maximum number of retries done num_retries:%d.", __func__, retries_done);
+    int timedout = is_api_call_timedout(hndl);
+    if ((retries_done > 1) && ((retries_done > hndl->max_retries) || timedout)) {
+        if (timedout) {
+            snprintf(hndl->errstr, sizeof(hndl->errstr), "%s:%d Timed out executing query num_retries:%d\n", __func__,
+                     __LINE__, retries_done);
+        } else {
+            sprintf(hndl->errstr, "%s: Maximum number of retries done num_retries:%d.", __func__, retries_done);
+        }
         if (is_hasql_commit) {
             cleanup_query_list(hndl, &commit_query_list, __LINE__);
         }
@@ -7399,7 +7393,7 @@ static int bms_srv_lookup(char hosts[][CDB2HOSTNAME_LEN], const char *dbname, co
     }
 #ifdef CDB2API_TEST
     for (int i = 0; i < *num_hosts; i++) {
-        fprintf(stderr, "FINAL NODE no:%d host:%s near nodes:%d\n", i, hosts[i], near_nodes);
+        LOG_CALL("FINAL NODE no:%d host:%s near nodes:%d\n", i, hosts[i], near_nodes);
     }
 #endif
     if (num_same_room)
@@ -7484,7 +7478,7 @@ no_roomresult:
     }
 #ifdef CDB2API_TEST
     for (int i = 0; i < *num_hosts; i++) {
-        fprintf(stderr, "FINAL NODE no:%d host:%s near nodes:%d\n", i, hosts[i], start_count);
+        LOG_CALL("FINAL NODE no:%d host:%s near nodes:%d\n", i, hosts[i], start_count);
     }
 #endif
     return 0;
@@ -7512,7 +7506,7 @@ static int comdb2db_get_dbhosts(cdb2_hndl_tp *hndl, const char *comdb2db_name, i
 
 #ifdef CDB2API_TEST
     if (cdb2_use_bmsd)
-        printf("Going ahead with comdb2db query\n");
+        LOG_CALL("Going ahead with comdb2db query\n");
 #endif
     if (!find_shards)
         *dbnum = 0;
@@ -8811,20 +8805,55 @@ void cdb2_set_argv0(cdb2_hndl_tp *hndl, const char *argv0)
     hndl->argv0_override = argv0 ? strdup(argv0) : NULL;
 }
 
-void cdb2_setDbIdentityBlob(cdb2_hndl_tp *hndl)
+int cdb2_setDbIdentityBlob(cdb2_hndl_tp *hndl)
 {
     if (!iam_identity || !identity_cb)
-        return;
+        return 0;
     int flags = 0;
     if (cdb2_use_optional_identity)
         flags |= CDB2_USE_OPTIONAL_IDENTITY;
     if (cdb2_non_threaded_identity)
         flags |= CDB2_NON_THREADED_IDENTITY;
     CDB2SQLQUERY__IdentityBlob *id_blob = identity_cb->getIdentity(hndl, flags);
-    if (id_blob && id_blob->data.data) {
+    if (!id_blob)
+        return -1;
+    if (id_blob->data.data) {
         hndl->id_blob = id_blob;
         hndl->id_blob_owned = 1;
     }
+    return 0;
+}
+
+int cdb2_serialize_db_identity(int *length, void **dta)
+{
+    *length = 0;
+    *dta = NULL;
+    if (!iam_identity || !identity_cb)
+        return 0;
+    int flags = 0;
+    if (cdb2_use_optional_identity)
+        flags |= CDB2_USE_OPTIONAL_IDENTITY;
+    if (cdb2_non_threaded_identity)
+        flags |= CDB2_NON_THREADED_IDENTITY;
+    CDB2SQLQUERY__IdentityBlob *id_blob = identity_cb->getIdentity(NULL, flags);
+    if (!id_blob)
+        return -1;
+    int rc = 0;
+    if (id_blob->data.data) {
+        size_t len = protobuf_c_message_get_packed_size((ProtobufCMessage *)id_blob);
+        void *buf = malloc(len);
+        if (!buf) {
+            rc = -1;
+        } else {
+            protobuf_c_message_pack((ProtobufCMessage *)id_blob, (uint8_t *)buf);
+            *dta = buf;
+            *length = (int)len;
+        }
+    }
+    free(id_blob->principal);
+    free(id_blob->data.data);
+    free(id_blob);
+    return rc;
 }
 #endif
 
@@ -9157,13 +9186,12 @@ out:
     return rc;
 }
 
-cdb2_event *cdb2_register_event(cdb2_hndl_tp *hndl, cdb2_event_type types,
+static cdb2_event *cdb2_register_event_varg(cdb2_hndl_tp *hndl, cdb2_event_type types,
                                 cdb2_event_ctrl ctrls, cdb2_event_callback cb,
-                                void *user_arg, int nargs, ...)
+                                void *user_arg, int nargs, va_list ap)
 {
     cdb2_event *ret;
     cdb2_event *curr;
-    va_list ap;
     int i;
 
     /* Allocate an event object. */
@@ -9179,10 +9207,8 @@ cdb2_event *cdb2_register_event(cdb2_hndl_tp *hndl, cdb2_event_type types,
     ret->argc = nargs;
 
     /* Copy over argument types. */
-    va_start(ap, nargs);
     for (i = 0; i != nargs; ++i)
         ret->argv[i] = va_arg(ap, cdb2_event_arg);
-    va_end(ap);
 
     if (hndl == NULL) {
         /* handle is NULL. We want to register to the global events. */
@@ -9200,6 +9226,17 @@ cdb2_event *cdb2_register_event(cdb2_hndl_tp *hndl, cdb2_event_type types,
             ;
         curr->next = ret;
     }
+    return ret;
+}
+
+cdb2_event *cdb2_register_event(cdb2_hndl_tp *hndl, cdb2_event_type types,
+                                cdb2_event_ctrl ctrls, cdb2_event_callback cb,
+                                void *user_arg, int nargs, ...)
+{
+    va_list ap;
+    va_start(ap, nargs);
+    cdb2_event *ret = cdb2_register_event_varg(hndl, types, ctrls, cb, user_arg, nargs, ap);
+    va_end(ap);
     return ret;
 }
 

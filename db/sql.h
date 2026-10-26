@@ -183,6 +183,9 @@ typedef struct osqlstate {
     /* verify handling */
     /* keep the log of sql strings for the current transaction */
     struct srs_tran *history;
+    int num_queries;   /* statements dispatched in the current replay iteration */
+    int total_queries; /* statements dispatched in the most recent clean replay iteration */
+    int in_replay_nested;
     int replay;  /* set this when a session is replayed, used by sorese */
     int sent_column_data; /* set this if we've already sent the column data */
 
@@ -783,6 +786,7 @@ struct sqlclntstate {
     uint8_t no_more_heartbeats;
     uint8_t done;
     plugin_func *done_cb; /* newsql_done_evbuffer */
+    plugin_func *save_cb;
     unsigned long long sqltick, sqltick_last_seen;
 
     int using_case_insensitive_like;
@@ -863,10 +867,10 @@ struct sqlclntstate {
     int isUnlocked;
     int writeTransaction;
     int prepare_only;
-    int verify_retries; /* how many verify retries we've borne */
-    int verifyretry_off;
+    int verify_retries;  /* how many verify retries we've done */
+    int verifyretry_off; /* whether verify retries are disabled */
     int pageordertablescan;
-    int snapshot; /* snapshot epoch placeholder */
+    int snapshot; /* snapshot epoch, >0 for a point-in-time transaction */
     int snapshot_file;
     int snapshot_offset;
     int is_hasql_retry;
@@ -922,7 +926,7 @@ struct sqlclntstate {
     int8_t wrong_db;
     int8_t high_availability_flag;
     int8_t hasql_on;
-    int8_t has_recording;
+    int8_t has_recording; /* whether client ran SELECTV in the current transaction */
     int8_t is_retry;
     int8_t get_cost;
     int8_t is_explain;
@@ -1000,7 +1004,7 @@ struct sqlclntstate {
     int last_pid;
     char* origin_host;
     int8_t sent_data_to_client;
-    int8_t is_asof_snapshot;
+    int8_t is_asof_snapshot;          /* whether client started a point-in-time transaction */
     LINKC_T(struct sqlclntstate) lnk; /* appsock + sbuf */
     TAILQ_ENTRY(sqlclntstate) lru_entry; /* libevent connections which can be closed */
     TAILQ_ENTRY(sqlclntstate) sql_entry; /* all libevent connections */
@@ -1044,9 +1048,10 @@ struct sqlclntstate {
     uint32_t last_checkpoint_lsn_file;
     uint32_t last_checkpoint_lsn_offset;
 
-    void *modsnap_registration; 
-    
-    int modsnap_in_progress; 
+    void *modsnap_registration;
+
+    int modsnap_in_progress;
+    int use_current_lsn_for_snapshot;
 
     int lastresptype;
     char *externalAuthUser;
@@ -1487,8 +1492,14 @@ int handle_fdb_push(struct sqlclntstate *clnt, struct errstat *err);
  * Same as handle_fdb_push, but for writes
  *
  */
-int handle_fdb_push_write(struct sqlclntstate *clnt, struct errstat *err,
-                          int n_extra_sets, const char **sets);
+int handle_fdb_push_write(struct sqlclntstate *clnt, struct errstat *err, int n_extra_sets, const char **sets,
+                          const char *sql);
+
+int fdb_push_get_nparams(fdb_push_connector_t *push);
+void fdb_push_set_nparams(fdb_push_connector_t *push, int nparams);
+struct param_data *fdb_push_get_params(fdb_push_connector_t *push);
+void fdb_push_set_params(fdb_push_connector_t *push, struct param_data *params);
+void fdb_push_clear_params(fdb_push_connector_t *push);
 
 int sqlite3LockStmtTables(sqlite3_stmt *pStmt);
 int sqlite3UnlockStmtTablesRemotes(struct sqlclntstate *clnt);
@@ -1726,6 +1737,7 @@ void ssl_set_clnt_user(struct sqlclntstate *);
 void clnt_plugin_reset(struct sqlclntstate *clnt);
 
 int check_sql_client_disconnect(struct sqlclntstate *clnt, char *file, int line);
+int is_stored_proc(struct sqlclntstate *clnt);
 
 /* Convert a sequence of Mem * to a serialized sqlite row */
 int sqlite3_unpacked_to_packed(Mem *mems, int nmems, char **ret_rec,

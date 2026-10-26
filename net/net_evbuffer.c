@@ -116,7 +116,9 @@ extern char gbl_dbname[MAX_DBNAME_LENGTH];
 extern char *gbl_myhostname;
 extern int gbl_accept_on_child_nets;
 extern int gbl_create_mode;
+extern int gbl_is_physical_replicant;
 extern int gbl_debug_pb_connectmsg_dbname_check;
+extern int gbl_debug_pb_connectmsg_physrep_check;
 extern int gbl_debug_pb_connectmsg_gibberish;
 extern int gbl_exit;
 extern int gbl_fullrecovery;
@@ -820,6 +822,10 @@ struct accept_info {
     char *dbname;
     struct ssl_data *ssl_data;
     char *origin;
+    int has_is_physrep;
+    int is_physrep;
+    TAILQ_ENTRY(accept_info) hostcheck_link; /* hostcheck thread queue link */
+    int hostcheck_ok;                        /* result of the peer-hostname check */
 };
 
 static int pending_connections; /* accepted, but not processed first-byte */
@@ -2560,6 +2566,93 @@ static void net_accept_ssl_error(void *data)
     accept_info_free(a);
 }
 
+/* Continue accepting a connection once the peer's claimed hostname has been
+   verified against its source address (see validate_host / hostcheck_fn).
+   Runs on the main event base.  Returns 0 on success (or once SSL setup has
+   been handed off), -1 to reject. */
+static int validate_host_finish(struct accept_info *a)
+{
+    check_base_thd();
+    if (a->c.flags & CONNECT_MSG_SSL) {
+        if (!SSL_IS_ABLE(gbl_rep_ssl_mode)) {
+            logmsg(LOGMSG_ERROR, "Peer requested SSL, but I don't have an SSL key pair.\n");
+            return -1;
+        }
+        a->origin = get_hostname_by_fileno(a->fd);
+        a->ssl_data = ssl_data_new(a->fd, a->origin);
+        accept_ssl_evbuffer(a->ssl_data, base, net_accept_ssl_error, net_accept_ssl_success, a);
+        return 0;
+    } else if (SSL_IS_REQUIRED(gbl_rep_ssl_mode)) {
+        logmsg(LOGMSG_ERROR, "Replicant SSL connections are required.\n");
+        return -1;
+    }
+    return accept_host(a);
+}
+
+/* Verifying that a peer's source address matches its claimed hostname can
+   require blocking DNS resolution (getaddrinfo), which must not run on the
+   event loop.  Connections that need the check are handed to a dedicated
+   thread, which resolves the hostname and then resumes acceptance back on the
+   main event base - mirroring newsql's gethostname thread. */
+extern int gbl_rep_verify_peer_hostname;
+
+static pthread_t hostcheck_thd;
+static pthread_mutex_t hostcheck_lk = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t hostcheck_cond = PTHREAD_COND_INITIALIZER;
+static TAILQ_HEAD(, accept_info) hostcheck_list = TAILQ_HEAD_INITIALIZER(hostcheck_list);
+static int hostcheck_ctr; /* current depth of hostcheck_list */
+
+/* Back on the event base: act on the resolver's verdict. */
+static void hostcheck_resume(int dummyfd, short what, void *data)
+{
+    struct accept_info *a = data;
+    if (!a->hostcheck_ok) {
+        logmsg(LOGMSG_ERROR, "%s fd:%d rejecting connection from node:%d host:%s: source address does not match\n",
+               __func__, a->fd, a->c.from_nodenum, a->from_host_interned);
+        accept_info_free(a);
+        return;
+    }
+    if (validate_host_finish(a) != 0) {
+        accept_info_free(a);
+    }
+}
+
+/* Dedicated thread: forward-resolve claimed hostnames off the event loop. */
+static void *hostcheck_fn(void *unused)
+{
+    int max_pending = 8;
+    comdb2_name_thread("hostcheck");
+    while (1) {
+        Pthread_mutex_lock(&hostcheck_lk);
+        while (TAILQ_EMPTY(&hostcheck_list)) {
+            Pthread_cond_wait(&hostcheck_cond, &hostcheck_lk);
+        }
+        struct accept_info *a = TAILQ_FIRST(&hostcheck_list);
+        TAILQ_REMOVE(&hostcheck_list, a, hostcheck_link);
+        int pending = --hostcheck_ctr;
+        Pthread_mutex_unlock(&hostcheck_lk);
+
+        struct timeval start, end, diff;
+        gettimeofday(&start, NULL);
+        a->hostcheck_ok = (net_validate_connect_host(a->from_host_interned, &a->ss) == 0);
+        gettimeofday(&end, NULL);
+        timersub(&end, &start, &diff);
+
+        /* Peer connects are infrequent, so the queue should stay shallow. Warn if a
+           resolution blocks or the backlog grows - either delays accepting peers. */
+        if (diff.tv_sec >= 1) {
+            logmsg(LOGMSG_WARN, "%s: slow peer-hostname resolution %ld.%03lds host:%s pending:%d\n", __func__,
+                   (long)diff.tv_sec, (long)diff.tv_usec / 1000, a->from_host_interned, pending);
+        } else if (pending > max_pending) {
+            max_pending = pending;
+            logmsg(LOGMSG_WARN, "%s: peer-hostname resolution backlog pending:%d\n", __func__, pending);
+        }
+
+        evtimer_once(base, hostcheck_resume, a); /* resume on the main event base */
+    }
+    return NULL;
+}
+
 static int validate_host(struct accept_info *a)
 {
     if (strcmp(a->from_host, gbl_myhostname) == 0) {
@@ -2603,20 +2696,31 @@ static int validate_host(struct accept_info *a)
         logmsg(LOGMSG_ERROR, "connection from node:%d host:%s not allowed\n", a->c.from_nodenum, host);
         return -1;
     }
-    if (a->c.flags & CONNECT_MSG_SSL) {
-        if (!SSL_IS_ABLE(gbl_rep_ssl_mode)) {
-            logmsg(LOGMSG_ERROR, "Peer requested SSL, but I don't have an SSL key pair.\n");
+    if (a->has_is_physrep) {
+        if (a->is_physrep && !gbl_is_physical_replicant) {
+            logmsg(LOGMSG_ERROR, "%s fd:%d rejecting physrep node %s: not a physrep cluster\n", __func__, a->fd, host);
             return -1;
         }
-        a->origin = get_hostname_by_fileno(a->fd);
-        a->ssl_data = ssl_data_new(a->fd, a->origin);
-        accept_ssl_evbuffer(a->ssl_data, base, net_accept_ssl_error, net_accept_ssl_success, a);
-        return 0;
-    } else if (SSL_IS_REQUIRED(gbl_rep_ssl_mode)) {
-        logmsg(LOGMSG_ERROR, "Replicant SSL connections are required.\n");
-        return -1;
+        if (!a->is_physrep && gbl_is_physical_replicant) {
+            logmsg(LOGMSG_ERROR, "%s fd:%d rejecting non-physrep node %s: this is a physrep cluster\n", __func__, a->fd,
+                   host);
+            return -1;
+        }
     }
-    return accept_host(a);
+    /* Confirm the connection's source address really belongs to the claimed
+       hostname, so a rogue node can't impersonate a trusted peer just by
+       putting its hostname in the connect message.  The check may block on DNS
+       resolution, so hand it to the hostcheck thread and resume acceptance in
+       validate_host_finish() once it completes. */
+    if (gbl_rep_verify_peer_hostname) {
+        Pthread_mutex_lock(&hostcheck_lk);
+        TAILQ_INSERT_TAIL(&hostcheck_list, a, hostcheck_link);
+        ++hostcheck_ctr;
+        Pthread_cond_signal(&hostcheck_cond); /* -> hostcheck_fn */
+        Pthread_mutex_unlock(&hostcheck_lk);
+        return 0;
+    }
+    return validate_host_finish(a);
 }
 
 static int process_long_hostname(struct accept_info *a)
@@ -2740,6 +2844,10 @@ static int process_connect_message_proto(struct accept_info *a)
     if (c->has_ssl && c->ssl) {
         a->c.flags |= CONNECT_MSG_SSL;
     }
+    if (c->has_is_physrep) {
+        a->has_is_physrep = 1;
+        a->is_physrep = c->is_physrep;
+    }
     net_connectmsg__free_unpacked(c, NULL);
     return bad ? -1 : validate_host(a);
 }
@@ -2796,6 +2904,8 @@ static int wr_connect_msg_proto(struct event_info *e)
         connect_message.has_ssl = 1;
         connect_message.ssl = 1;
     }
+    connect_message.has_is_physrep = 1;
+    connect_message.is_physrep = gbl_is_physical_replicant || gbl_debug_pb_connectmsg_physrep_check;
 
     // send message
     int len = net_connectmsg__get_packed_size(&connect_message);
@@ -3561,6 +3671,7 @@ static void setup_bases(void)
 {
     event_set_fatal_callback(libevent_fatal_cb);
     init_base(&base_thd, &base, "main", NULL);
+    Pthread_create(&hostcheck_thd, NULL, hostcheck_fn, NULL); /* off-loads peer-hostname DNS checks */
     if (dedicated_timer) {
         gettimeofday(&timer_tick, NULL);
         init_base(&timer_thd, &timer_base, "timer", &timer_tick);

@@ -38,8 +38,7 @@ extern int gbl_retro_tpt_verbose;
 
 extern void free_cached_idx(uint8_t **cached_idx);
 
-static int reload_rename_table(tran_type *tran, const char *name,
-                               const char *newtable)
+static int reload_rename_table(tran_type *tran, const char *name, const char *newtable)
 {
     int bdberr = 0;
     struct dbtable *db = get_dbtable_by_name(name);
@@ -50,15 +49,17 @@ static int reload_rename_table(tran_type *tran, const char *name,
     }
 
     if (rename_db(db, newtable)) {
-        logmsg(LOGMSG_ERROR, "%s: failed to rename %s to %s \n", __func__, name,
-               newtable);
+        logmsg(LOGMSG_ERROR, "%s: failed to rename %s to %s \n", __func__, name, newtable);
+        return -1;
+    }
+
+    if (bdb_reload_file_versions(db->handle, tran, &bdberr)) {
+        logmsg(LOGMSG_ERROR, "%s: failed to reload file versions for %s\n", __func__, newtable);
         return -1;
     }
 
     if (bdb_table_version_select(newtable, tran, &db->tableversion, &bdberr)) {
-        logmsg(LOGMSG_ERROR,
-               "%s: failed to retrieve table version for new %s \n", __func__,
-               newtable);
+        logmsg(LOGMSG_ERROR, "%s: failed to retrieve table version for new %s \n", __func__, newtable);
         return -1;
     }
 
@@ -284,8 +285,7 @@ int live_sc_post_update_delayed_key_adds(struct ireq *iq, void *trans, unsigned 
 #endif
     /* need to check where the cursor is, even tho that check was done once in
      * post_update */
-    int is_gen_gt_scptr = is_genid_right_of_stripe_pointer(
-        iq->usedb->handle, newgenid, usedb->sc_to->sc_genids);
+    int is_gen_gt_scptr = is_genid_right_of_stripe_pointer(iq->usedb->handle, newgenid, usedb->sc_from->sc_genids);
     if (is_gen_gt_scptr) {
         if (iq->debug) {
             reqprintf(iq, "%s: skip genid 0x%llx to the right of scptr", __func__, newgenid);
@@ -1141,7 +1141,7 @@ static int scdone_rowlocks(const char tablename[], void *arg, scdone_t type)
         break;
     case 2:
         gbl_sql_tranlevel_preserved = gbl_sql_tranlevel_default;
-        gbl_sql_tranlevel_default = gbl_snapshot_impl;
+        gbl_sql_tranlevel_default = TRANLEVEL_SNAPISOL;
         break;
     }
     if (rc != 0) {

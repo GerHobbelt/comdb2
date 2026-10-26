@@ -496,16 +496,9 @@ REGISTER_TUNABLE("enable_prefault_udp", "Send lossy prefault requests to replica
 REGISTER_TUNABLE("enable_selectv_range_check",
                  "If set, SELECTV will send ranges for verification, not every "
                  "touched record. (Default: off)",
-                 TUNABLE_BOOLEAN, &gbl_selectv_rangechk, NOARG | READONLY, NULL, NULL, NULL, NULL);
-REGISTER_TUNABLE("disable_selectv_range_check",
-                 "Disables 'enable_selectv_range_check'", TUNABLE_BOOLEAN,
-                 &gbl_selectv_rangechk, INVERSE_VALUE | NOARG, NULL, NULL, NULL,
-                 NULL);
-REGISTER_TUNABLE("enable_snapshot_isolation",
-                 "Enable to allow SNAPSHOT level transactions to run against "
-                 "the database. (Default: off)",
-                 TUNABLE_BOOLEAN, &gbl_snapisol, READONLY, NULL, NULL, NULL,
-                 NULL);
+                 TUNABLE_BOOLEAN, &gbl_selectv_rangechk, NOARG | READONLY | READEARLY, NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("disable_selectv_range_check", "Disables 'enable_selectv_range_check'", TUNABLE_BOOLEAN,
+                 &gbl_selectv_rangechk, INVERSE_VALUE | NOARG | READEARLY, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("enable_serial_isolation",
                  "Enable to allow SERIALIZABLE level transactions to run against "
                  "the database. (Default: off)",
@@ -577,26 +570,31 @@ REGISTER_TUNABLE("fdb_watchdog_latency_sec",
                  &gbl_fdb_watchdog_latency_secs, 0, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("fdb_watchdog_debug", "Introduces a long lock wait for fdb array to test fdb watchdog",
                  TUNABLE_INTEGER, &gbl_fdb_watchdog_debug, INTERNAL, NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("fdb_add_stat_delay_ms",
+                 "Testing only: sleep this many ms in the fdb schema/stats retrieval window to widen the "
+                 "stat-collection race. (Default: 0)",
+                 TUNABLE_INTEGER, &gbl_fdb_add_stat_delay_ms, INTERNAL, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("fdb_watchdog_alerts", "Output only, reports how many fdb watchdog alerts were reported",
                  TUNABLE_INTEGER, &gbl_fdb_watchdog_alerts, READONLY, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("forbid_ulonglong", "Disallow u_longlong. (Default: on)", TUNABLE_BOOLEAN, &gbl_forbid_ulonglong,
                  NOARG | READEARLY, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("force_highslot", NULL, TUNABLE_BOOLEAN, &gbl_force_highslot, READONLY | NOARG, NULL, NULL, NULL,
                  NULL);
-REGISTER_TUNABLE("foreign_db_allow_cross_class", NULL, TUNABLE_BOOLEAN, &gbl_fdb_allow_cross_classes,
-                 READONLY | NOARG | READEARLY, NULL, NULL, NULL, NULL);
-REGISTER_TUNABLE("foreign_db_resolve_local", NULL, TUNABLE_BOOLEAN, &gbl_fdb_resolve_local,
-                 READONLY | NOARG | READEARLY, NULL, NULL, NULL, NULL);
-REGISTER_TUNABLE("foreign_db_push_remote", "Fdb proxy more for reads (OFF turns off writes as well). (Default: on)", TUNABLE_BOOLEAN, &gbl_fdb_push_remote, NOARG, NULL, NULL, 
-                 fdb_push_update, NULL);
+REGISTER_TUNABLE("foreign_db_resolve_local", NULL, TUNABLE_BOOLEAN, &gbl_fdb_resolve_local, NOARG | READEARLY, NULL,
+                 NULL, NULL, NULL);
+REGISTER_TUNABLE("foreign_db_resolve_tier",
+                 "Resolve all FDB access to this tier (e.g. prod, alpha). (Default: NULL, use local tier)",
+                 TUNABLE_STRING, &gbl_fdb_resolve_tier, READEARLY, NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("foreign_db_class_override_spew_limit",
+                 "Rate limit for deprecated class override warnings. (Default: 100)", TUNABLE_INTEGER,
+                 &gbl_fdb_class_override_spew_limit, 0, NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("foreign_db_push_remote", "Fdb proxy more for reads (OFF turns off writes as well). (Default: on)",
+                 TUNABLE_BOOLEAN, &gbl_fdb_push_remote, NOARG, NULL, NULL, fdb_push_update, NULL);
 REGISTER_TUNABLE("foreign_db_push_remote_writes", "Fdb proxy mode for writes (ON turns on reads as well). (Default: on)", TUNABLE_BOOLEAN, &gbl_fdb_push_remote_write, NOARG, NULL, NULL,
                  fdb_push_write_update, NULL);
 REGISTER_TUNABLE("foreign_db_push_redirect",
                  "Redirect fdb query to run via client instead of on server. (Default: off)", TUNABLE_BOOLEAN,
                  &gbl_fdb_push_redirect_foreign, NOARG, NULL, NULL, NULL, NULL);
-REGISTER_TUNABLE("foreign_db_resolve_local", NULL, TUNABLE_BOOLEAN,
-                 &gbl_fdb_resolve_local, READONLY | NOARG | READEARLY, NULL,
-                 NULL, NULL, NULL);
 REGISTER_TUNABLE("foreign_db_auth_enabled", "Redirect extern auth data to remote server. (Default: on)",
                  TUNABLE_BOOLEAN, &gbl_fdb_auth_enabled, NOARG, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("foreign_db_auth_error", "Error out on fdb access without auth being enabled. (Default: off)",
@@ -1175,11 +1173,8 @@ REGISTER_TUNABLE("sql_time_threshold",
                  "reported as running a long time. (Default: 5000 ms)",
                  TUNABLE_INTEGER, &gbl_sql_time_threshold, 0, NULL, NULL,
                  NULL, NULL);
-REGISTER_TUNABLE("sql_tranlevel_default",
-                 "Sets the default SQL transaction level for the database.",
-                 TUNABLE_ENUM, &gbl_sql_tranlevel_default, READONLY,
-                 sql_tranlevel_default_value, NULL,
-                 sql_tranlevel_default_update, NULL);
+REGISTER_TUNABLE("sql_tranlevel_default", "Sets the default SQL transaction level for the database.", TUNABLE_ENUM,
+                 &gbl_sql_tranlevel_default, 0, sql_tranlevel_default_value, NULL, sql_tranlevel_default_update, NULL);
 REGISTER_TUNABLE("static_tag_blob_fix", NULL, TUNABLE_BOOLEAN,
                  &gbl_force_notnull_static_tag_blobs, READONLY | NOARG, NULL,
                  NULL, NULL, NULL);
@@ -1221,6 +1216,10 @@ REGISTER_TUNABLE("test_sc_resume_race",
                  "Test race between schemachange resume and blockprocessor",
                  TUNABLE_BOOLEAN, &gbl_test_sc_resume_race, READONLY, NULL,
                  NULL, NULL, NULL);
+REGISTER_TUNABLE("test_sc_delay_after_unset_running",
+                 "Delay in seconds after sc_set_running(0) before commit, to "
+                 "reproduce sc_set_running/trans_commit race",
+                 TUNABLE_INTEGER, &gbl_test_sc_delay_after_unset_running, READONLY, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("throttlesqloverlog",
                  "On a full queue of SQL requests, dump the current thread "
                  "pool this often (in secs). (Default: 5sec)",
@@ -1370,6 +1369,10 @@ REGISTER_TUNABLE("debug.protobuf_connectmsg_dbname_check",
                  "Send the wrong dbname in the connect message to test that a node in the same cluster should not "
                  "connect in this case (Default: 0)",
                  TUNABLE_BOOLEAN, &gbl_debug_pb_connectmsg_dbname_check, INTERNAL, NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("debug.protobuf_connectmsg_physrep_check",
+                 "Pretend to be a physrep node in the connect message to test that a physrep node should not "
+                 "connect to a non-physrep cluster (Default: 0)",
+                 TUNABLE_BOOLEAN, &gbl_debug_pb_connectmsg_physrep_check, INTERNAL, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("debug.protobuf_connectmsg_gibberish",
                  "Don't understand the new protobuf connnect message to test connecting with older versions of comdb2"
                  " (Default: 0)",
@@ -1473,11 +1476,16 @@ REGISTER_TUNABLE("sql_logfill_lookahead_records",
 REGISTER_TUNABLE("sql_logfill_next_timeout", "Max amount of time logfill blocked on transaction-logs.  (Default: 10)",
                  TUNABLE_INTEGER, &gbl_sql_logfill_next_timeout, 0, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("sql_logfill_auto_disabled",
-                 "Set to 1 when sql-logfill has been auto-disabled due to consecutive failures.  (Default: 0)",
-                 TUNABLE_INTEGER, (int *)&gbl_sql_logfill_auto_disabled, READONLY, NULL, NULL, NULL, NULL);
+                 "Set to 1 when sql-logfill has been auto-disabled due to consecutive failures; clear it to 0 to "
+                 "resume the parked sql-logfill threads.  (Default: 0)",
+                 TUNABLE_INTEGER, (int *)&gbl_sql_logfill_auto_disabled, 0, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("sql_logfill_autodisable_threshold",
                  "Disable sql-logfill after this many consecutive authentication failures.  (Default: 5)",
                  TUNABLE_INTEGER, &gbl_sql_logfill_autodisable_threshold, 0, NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("sql_logfill_request_fail_autodisable_threshold",
+                 "Disable sql-logfill after this many consecutive failed log requests to a reachable master "
+                 "(e.g. all sql engines busy and queue full, surfaced as a connect/io error).  (Default: 5)",
+                 TUNABLE_INTEGER, &gbl_sql_logfill_request_fail_autodisable_threshold, 0, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("periodic_rep_report", "Report replication status every second.  (Default: on)", TUNABLE_BOOLEAN,
                  &gbl_periodic_rep_report, 0, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("rep_verify_always_grab_writelock", "Force every rep_verify to grab writelock.", TUNABLE_BOOLEAN,
@@ -2430,17 +2438,20 @@ REGISTER_TUNABLE("allow_old_authn", "Reuse old successful authentication for the
                  TUNABLE_BOOLEAN, &gbl_allow_old_authn, NOARG | READEARLY,
                  NULL, NULL, NULL, NULL);
 
-REGISTER_TUNABLE("externalauth", NULL, TUNABLE_BOOLEAN, &gbl_uses_externalauth, NOARG | READEARLY,
-                 NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("externalauth", NULL, TUNABLE_BOOLEAN, &gbl_uses_externalauth, NOARG | READEARLY, NULL, NULL,
+                 externalauth_update, NULL);
 
 REGISTER_TUNABLE("externalauth_connect", "Check for externalauth only once on connect", TUNABLE_BOOLEAN,
                  &gbl_uses_externalauth_connect, NOARG | READEARLY, NULL, NULL, NULL, NULL);
 
-REGISTER_TUNABLE("vtab_externalauth", "Use IAM for vtab access control (Default: on)", TUNABLE_BOOLEAN,
+REGISTER_TUNABLE("vtab_externalauth", "Use IAM for vtab access control (Default: off)", TUNABLE_BOOLEAN,
                  &gbl_vtab_externalauth, 0, NULL, NULL, NULL, NULL);
 
 REGISTER_TUNABLE("vtab_externalauth_strict", "Enforce access control on all CDB2_ALLOW_USER vtabs (Default: off)",
                  TUNABLE_BOOLEAN, &gbl_vtab_externalauth_strict, 0, NULL, NULL, NULL, NULL);
+
+REGISTER_TUNABLE("vtab_externalauth_warn", "Log vtab access denials without enforcing (Default: on)", TUNABLE_BOOLEAN,
+                 &gbl_vtab_externalauth_warn, 0, NULL, NULL, NULL, NULL);
 
 REGISTER_TUNABLE("externalauth_warn", "Warn instead of returning error in case of missing authdata",
                  TUNABLE_BOOLEAN, &gbl_externalauth_warn, NOARG | READEARLY,
@@ -2475,14 +2486,14 @@ REGISTER_TUNABLE("sqlite_use_temptable_for_rowset",
                  "Use temptable instead of sqlite's binary search tree, for recording rowids (Default: ON)",
                  TUNABLE_BOOLEAN, &gbl_sqlite_use_temptable_for_rowset, 0, NULL, NULL, NULL, NULL);
 
-REGISTER_TUNABLE("max_identity_cache", "Max cache size of externalauth identities (Default: 500)",
-                 TUNABLE_INTEGER, &gbl_identity_cache_max, READONLY, NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("max_identity_cache", "Max cache size of externalauth identities (Default: 1000)", TUNABLE_INTEGER,
+                 &gbl_identity_cache_max, READONLY, NULL, NULL, NULL, NULL);
 
 REGISTER_TUNABLE("authentication_cache_ageout", "Max age of authentication cache (Default: 900 seconds)",
                  TUNABLE_INTEGER, &gbl_authentication_cache_ageout, 0, NULL, NULL, NULL, NULL);
 
-REGISTER_TUNABLE("max_authorization_cache", "Max cache size of authorized identities (Default: 2000)",
-                 TUNABLE_INTEGER, &gbl_authorization_cache_max, READONLY, NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("max_authorization_cache", "Max cache size of authorized identities (Default: 4000)", TUNABLE_INTEGER,
+                 &gbl_authorization_cache_max, READONLY, NULL, NULL, NULL, NULL);
 
 REGISTER_TUNABLE("authz_cache", "Enable per query caching of authorized tables.  (Default: on)",
                  TUNABLE_BOOLEAN, &gbl_cache_authz_perms, 0, NULL, NULL, NULL, NULL);
@@ -2495,6 +2506,9 @@ REGISTER_TUNABLE("iam_usermetric_verbosity", "IAM user metric verbosity [Default
 
 REGISTER_TUNABLE("iam_decision_history", "Enable IAM decision history [Default: 1 (on)]", TUNABLE_INTEGER,
                  &gbl_iam_decision_history, 1, NULL, NULL, NULL, NULL);
+
+REGISTER_TUNABLE("iam_drop_raw_metrics", "Drop raw IAM metrics and keep only pre-aggregated data (Default: off)",
+                 TUNABLE_BOOLEAN, &gbl_iam_drop_raw_metrics, NOARG, NULL, NULL, NULL, NULL);
 
 REGISTER_TUNABLE("iam_allow_sp_resource", "Allow stored-procedure as IAM resource [Default: 1 (on)]", TUNABLE_INTEGER,
                  &gbl_use_sp_resource, 0, NULL, NULL, NULL, NULL);
@@ -2687,4 +2701,12 @@ REGISTER_TUNABLE("clear_ufid_on_db_close", "Clear ufid hash on db->close", TUNAB
                  INTERNAL, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("get_peer_fqdn", "When set, use peer's FQDN", TUNABLE_BOOLEAN, &gbl_get_peer_fqdn, INTERNAL, NULL,
                  NULL, NULL, NULL);
+
+REGISTER_TUNABLE("rep_verify_peer_hostname",
+                 "Reject an incoming cluster connection unless its source "
+                 "address resolves (forward-confirmed reverse DNS) to the "
+                 "hostname the peer claims in its connect message. Disable "
+                 "only in environments without reliable reverse DNS. "
+                 "(Default: on)",
+                 TUNABLE_BOOLEAN, &gbl_rep_verify_peer_hostname, 0, NULL, NULL, NULL, NULL);
 #endif /* _DB_TUNABLES_H */

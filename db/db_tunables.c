@@ -111,11 +111,13 @@ extern int gbl_fdb_track_hints;
 extern int gbl_fdb_watchdog_secs;
 extern int gbl_fdb_watchdog_latency_secs;
 extern int gbl_fdb_watchdog_debug;
+extern int gbl_fdb_add_stat_delay_ms;
 extern int gbl_fdb_watchdog_alerts;
 extern int gbl_forbid_ulonglong;
 extern int gbl_force_highslot;
-extern int gbl_fdb_allow_cross_classes;
 extern int gbl_fdb_resolve_local;
+extern char *gbl_fdb_resolve_tier;
+extern int gbl_fdb_class_override_spew_limit;
 extern int gbl_fdb_push_redirect_foreign;
 extern int gbl_fdb_push_remote;
 extern int gbl_fdb_push_remote_write;
@@ -175,6 +177,7 @@ extern int gbl_test_trigger_deadlock;
 extern int gbl_llmeta_deadlock_poll;
 extern int gbl_test_scindex_deadlock;
 extern int gbl_test_sc_resume_race;
+extern int gbl_test_sc_delay_after_unset_running;
 extern int gbl_track_weighted_queue_metrics_separately;
 extern int gbl_typessql;
 extern int gbl_typessql_records_max;
@@ -183,7 +186,6 @@ extern int gbl_db_lock_maxid_override;
 extern int gbl_udp;
 extern int gbl_update_delete_limit;
 extern int gbl_updategenids;
-extern int gbl_use_modsnap_for_snapshot;
 extern int gbl_use_node_pri;
 extern int gbl_watchdog_watch_threshold;
 extern int portmux_port;
@@ -247,6 +249,7 @@ extern int gbl_sql_logfill_dedicated_apply_thread;
 extern int gbl_sql_logfill_lookahead_records;
 extern int gbl_sql_logfill_next_timeout;
 extern int gbl_sql_logfill_autodisable_threshold;
+extern int gbl_sql_logfill_request_fail_autodisable_threshold;
 extern int gbl_sql_logfill_auto_disabled;
 extern int gbl_dedup_rep_all_reqs;
 extern int gbl_apply_queue_memory;
@@ -477,6 +480,7 @@ extern int gbl_debug_omit_idx_write;
 extern int gbl_debug_omit_blob_write;
 extern int gbl_debug_skip_constraintscheck_on_insert;
 extern int gbl_debug_pb_connectmsg_dbname_check;
+extern int gbl_debug_pb_connectmsg_physrep_check;
 extern int gbl_debug_pb_connectmsg_gibberish;
 extern int gbl_debug_omit_zap_on_rebuild;
 extern int gbl_debug_txn_sleep;
@@ -646,6 +650,7 @@ extern int gbl_accept_headroom;
 extern int gbl_db_track_open;
 extern int gbl_clear_ufid_on_db_close;
 extern int gbl_get_peer_fqdn;
+extern int gbl_rep_verify_peer_hostname;
 
 int parse_int64(const char *value, int64_t *num);
 
@@ -1166,19 +1171,6 @@ static int fdb_push_update(void *context, void *value)
 /* Forward declaration */
 int ctrace_set_rollat(void *unused, void *value);
 
-/*
- * The map is enabled if all of its dependencies are enabled and
- * any enabled feature depends on it.
- */
-int get_commit_lsn_map_switch_value()
-{
-    const int dependencies_are_enabled = gbl_utxnid_log;
-    const int enabled_dependent_exists = 
-        gbl_test_commit_lsn_map || gbl_use_modsnap_for_snapshot;
-    
-    return dependencies_are_enabled && enabled_dependent_exists;
-}
-
 /* Return the value for sql_tranlevel_default. */
 static void *sql_tranlevel_default_value(void *context)
 {
@@ -1209,7 +1201,7 @@ static int sql_tranlevel_default_update(void *context, void *value)
     } else if (tokcmp(tok, ltok, "recom") == 0) {
         gbl_sql_tranlevel_default = TRANLEVEL_RECOM;
     } else if (tokcmp(tok, ltok, "snapshot") == 0) {
-        gbl_sql_tranlevel_default = gbl_snapshot_impl;
+        gbl_sql_tranlevel_default = TRANLEVEL_SNAPISOL;
     } else if (tokcmp(tok, ltok, "serial") == 0) {
         gbl_sql_tranlevel_default = TRANLEVEL_SERIAL;
     } else {
@@ -1303,6 +1295,25 @@ static int iam_base_bri_update(void *context, void *value)
 {
     comdb2_tunable *tunable = (comdb2_tunable *)context;
     *(char **)tunable->var = intern((char *)value);
+    return 0;
+}
+
+static int externalauth_update(void *context, void *value)
+{
+    comdb2_tunable *tunable = (comdb2_tunable *)context;
+    int val = *(int *)value;
+    logmsg(LOGMSG_USER, "%s called with value %d\n", __func__, val);
+    if (val && gbl_fullrecovery) {
+        logmsg(LOGMSG_USER, "External authentication cannot be enabled during full recovery; "
+                            "leaving it disabled\n");
+        val = 0;
+    }
+    if (val) {
+        logmsg(LOGMSG_USER, "External authentication enabled\n");
+    } else {
+        logmsg(LOGMSG_USER, "External authentication disabled\n");
+    }
+    *(int *)tunable->var = val;
     return 0;
 }
 

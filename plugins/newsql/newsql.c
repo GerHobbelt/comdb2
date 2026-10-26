@@ -43,7 +43,6 @@ extern int gbl_return_long_column_names;
 extern int gbl_typessql;
 extern int gbl_incoherent_clnt_wait;
 extern int gbl_new_leader_duration;
-extern int gbl_use_modsnap_for_snapshot;
 extern int gbl_gen_shard_verbose;
 void dump_response(const CDB2SQLRESPONSE *r);
 
@@ -872,8 +871,17 @@ static int newsql_row_remtran(struct sqlclntstate *clnt, const char *name,
     if (!clnt->flat_col_vals)
         value[0] = &cols[0];
     cdb2__sqlresponse__column__init(&cols[0]);
-    int64_t i64 = val;
-    newsql_integer(cols, 0, i64, flip);
+
+    char strbuf[24];
+    if (appdata->col_info.type[0] == SQLITE_TEXT) {
+        /* fastsql compat: column was declared as TEXT, send as string */
+        cols[0].value.len = snprintf(strbuf, sizeof(strbuf), "%d", val) + 1;
+        cols[0].value.data = (uint8_t *)strbuf;
+    } else {
+        int64_t i64 = val;
+        newsql_integer(cols, 0, i64, flip);
+    }
+
     if (clnt->flat_col_vals)
         bd[0] = cols[0].value;
 
@@ -1398,6 +1406,13 @@ static int newsql_get_snapshot(struct sqlclntstate *clnt, int *file,
         *file = sqlquery->snapshot_info->file;
         *offset = sqlquery->snapshot_info->offset;
     }
+    /* On ha-retry, statements after BEGIN (e.g. INSERT) carry no
+     * snapshot_info in their sqlquery.  Fall back to the snapshot stored
+     * on the clnt during BEGIN handling, just as fill_snapinfo does. */
+    if (*file == 0 && clnt->is_hasql_retry && clnt->snapshot_file) {
+        *file = clnt->snapshot_file;
+        *offset = clnt->snapshot_offset;
+    }
     return 0;
 }
 
@@ -1744,8 +1759,8 @@ int process_set_commands(struct sqlclntstate *clnt, CDB2SQLQUERY *sql_query)
                                  sqlstr);
                         rc = ii + 1;
                     } else if (clnt->dbtran.mode != TRANLEVEL_SOSQL) {
-                        int snapshot_by_default =
-                            (clnt->dbtran.mode == TRANLEVEL_MODSNAP && gbl_sql_tranlevel_default == TRANLEVEL_MODSNAP);
+                        int snapshot_by_default = (clnt->dbtran.mode == TRANLEVEL_SNAPISOL &&
+                                                   gbl_sql_tranlevel_default == TRANLEVEL_SNAPISOL);
                         if (snapshot_by_default) {
                             logmsg(LOGMSG_DEBUG, "snapshot is on by default, use socksql instead\n");
                             clnt->dbtran.mode = TRANLEVEL_SOSQL;
@@ -1779,28 +1794,18 @@ int process_set_commands(struct sqlclntstate *clnt, CDB2SQLQUERY *sql_query)
                         clnt->dbtran.mode = TRANLEVEL_SOSQL;
                     } else if (strncasecmp(sqlstr, "snap", 4) == 0) {
                         sqlstr += 4;
-                        clnt->dbtran.mode = gbl_snapshot_impl;
+                        clnt->dbtran.mode = TRANLEVEL_SNAPISOL;
                         clnt->verify_retries = 0;
                         if (clnt->hasql_on == 1) {
                             newsql_set_high_availability(clnt);
-                            logmsg(LOGMSG_ERROR, "Enabling snapshot %s isolation high availability\n",
-                                   gbl_use_modsnap_for_snapshot ? "(modsnap)" : "");
-                        }
-                    } else if (strncasecmp(sqlstr, "mod", 3) == 0) {
-                        sqlstr += 3;
-                        clnt->dbtran.mode = TRANLEVEL_MODSNAP; 
-                        clnt->verify_retries = 0;
-                        if (clnt->hasql_on == 1) {
-                            newsql_set_high_availability(clnt);
-                            logmsg(LOGMSG_ERROR, "Enabling snapshot (modsnap) isolation "
-                                                 "high availability\n");
+                            logmsg(LOGMSG_ERROR, "Enabling snapshot isolation high availability\n");
                         }
                     }
                     if (clnt->dbtran.mode == TRANLEVEL_INVALID) {
                         rc = ii + 1;
                     } else if (clnt->dbtran.mode != TRANLEVEL_SOSQL && clnt->dbtran.maxchunksize) {
-                        int snapshot_by_default =
-                            (clnt->dbtran.mode == TRANLEVEL_MODSNAP && gbl_sql_tranlevel_default == TRANLEVEL_MODSNAP);
+                        int snapshot_by_default = (clnt->dbtran.mode == TRANLEVEL_SNAPISOL &&
+                                                   gbl_sql_tranlevel_default == TRANLEVEL_SNAPISOL);
                         if (snapshot_by_default) {
                             logmsg(LOGMSG_DEBUG, "snapshot is on by default, use socksql instead\n");
                             clnt->dbtran.mode = TRANLEVEL_SOSQL;
@@ -1965,9 +1970,7 @@ int process_set_commands(struct sqlclntstate *clnt, CDB2SQLQUERY *sql_query)
                 sqlstr = skipws(sqlstr);
                 if (strncasecmp(sqlstr, "on", 2) == 0) {
                     clnt->hasql_on = 1;
-                    if (clnt->dbtran.mode == TRANLEVEL_SERIAL ||
-                        clnt->dbtran.mode == TRANLEVEL_SNAPISOL || 
-                        clnt->dbtran.mode == TRANLEVEL_MODSNAP) {
+                    if (clnt->dbtran.mode == TRANLEVEL_SERIAL || clnt->dbtran.mode == TRANLEVEL_SNAPISOL) {
                         newsql_set_high_availability(clnt);
                         sql_debug_logf(clnt, __func__, __LINE__,
                                        "setting "
@@ -2096,6 +2099,10 @@ int process_set_commands(struct sqlclntstate *clnt, CDB2SQLQUERY *sql_query)
                 sqlstr += 9;
                 sqlstr = skipws(sqlstr);
                 clnt->rowbuffer = (strncasecmp(sqlstr, "on", 2) == 0);
+            } else if (strncasecmp(sqlstr, "use_current_lsn_for_snapshot", 28) == 0) {
+                sqlstr += 28;
+                sqlstr = skipws(sqlstr);
+                clnt->use_current_lsn_for_snapshot = (strncasecmp(sqlstr, "on", 2) == 0);
             } else if (strncasecmp(sqlstr, "sockbplog", 10) == 0) {
                 init_bplog_socket(clnt);
                 rc = 0;
@@ -2169,20 +2176,20 @@ int process_set_commands(struct sqlclntstate *clnt, CDB2SQLQUERY *sql_query)
                     logmsg(LOGMSG_USER, "setting clnt->remsql_set.numcols to %d\n",
                        clnt->remsql_set.numcols);
                 }
-             } else if (strncasecmp(sqlstr, "PARTITION COLS ", 15) == 0) {
-                 if (clnt->remsql_set.numcols == 0) {
-                     /* DROP sends numcols=0; no columns to extract */
-                 } else if (!(clnt->remsql_set.columns = (char **)malloc(sizeof(char *) * clnt->remsql_set.numcols))) {
-                     snprintf(err, sizeof(err), "out of memory for columns");
-                     rc = ii + 1;
-                 } else {
-                     rc = partition_extract_string_params(&sqlstr[15], clnt->remsql_set.columns,
-                                                          clnt->remsql_set.numcols, __func__);
-                     if (rc) {
-                         snprintf(err, sizeof(err), "failed to extract columns");
-                         rc = ii + 1;
-                     }
-                 }
+            } else if (strncasecmp(sqlstr, "PARTITION COLS ", 15) == 0) {
+                if (clnt->remsql_set.numcols == 0) {
+                    /* DROP sends numcols=0; no columns to extract */
+                } else if (!(clnt->remsql_set.columns = (char **)malloc(sizeof(char *) * clnt->remsql_set.numcols))) {
+                    snprintf(err, sizeof(err), "out of memory for columns");
+                    rc = ii + 1;
+                } else {
+                    rc = partition_extract_string_params(&sqlstr[15], clnt->remsql_set.columns,
+                                                         clnt->remsql_set.numcols, __func__);
+                    if (rc) {
+                        snprintf(err, sizeof(err), "failed to extract columns");
+                        rc = ii + 1;
+                    }
+                }
             } else if (strncasecmp(sqlstr, "PARTITION SHARDS ", 17) == 0) {
                 clnt->remsql_set.shardnames = (char**)malloc(sizeof(char*) * clnt->remsql_set.numdbs);
                 if (!clnt->remsql_set.shardnames) {
@@ -2262,6 +2269,9 @@ int forward_set_commands(struct sqlclntstate *clnt, cdb2_hndl_tp *hndl,
                          struct errstat *err)
 {
     struct newsql_appdata *appdata = clnt->appdata;
+    if (!appdata) /* e.g. internal/trigger clnt: nothing to forward */
+        return 0;
+
     CDB2SQLQUERY *sql_query = appdata->sqlquery;
     int rc = 0;
 
@@ -2449,7 +2459,7 @@ newsql_loop_result newsql_loop(struct sqlclntstate *clnt, CDB2SQLQUERY *sql_quer
     }
     if (sql_query->client_info) {
         if (clnt->rawnodestats) {
-            release_node_stats(clnt->argv0, clnt->stack, clnt->origin);
+            release_node_stats(clnt->origin_argv0 ? clnt->origin_argv0 : clnt->argv0, clnt->stack, clnt->origin);
             clnt->rawnodestats = NULL;
         }
         if (clnt->conninfo.pid && clnt->conninfo.pid != sql_query->client_info->pid) {
@@ -2601,7 +2611,7 @@ void newsql_effects(CDB2SQLRESPONSE *r, CDB2EFFECTS *e, struct sqlclntstate *cln
     r->response_type = RESPONSE_TYPE__COMDB2_INFO;
     int verify = !clnt->verifyretry_off;
     enum transaction_level mode = clnt->dbtran.mode;
-    if (verify && mode != TRANLEVEL_MODSNAP && mode != TRANLEVEL_SNAPISOL && mode != TRANLEVEL_SERIAL) {
+    if (verify && mode != TRANLEVEL_SNAPISOL && mode != TRANLEVEL_SERIAL) {
         r->error_code = -1;
         r->error_string = "Get effects not supported in transaction with verifyretry on";
         return;

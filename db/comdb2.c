@@ -239,8 +239,9 @@ int64_t gbl_num_auth_allowed = 0;
 int64_t gbl_num_auth_denied = 0;
 int gbl_allow_old_authn = 1;
 int gbl_uses_externalauth = 0;
-int gbl_vtab_externalauth = 1;
+int gbl_vtab_externalauth = 0;
 int gbl_vtab_externalauth_strict = 0;
+int gbl_vtab_externalauth_warn = 1;
 #ifdef COMDB2_TEST
 int gbl_uses_simpleauth = 0;
 #endif
@@ -249,13 +250,14 @@ int gbl_externalauth_warn = 0;
 int gbl_consumer_auth_warnonly = 1;
 int gbl_admin_bypass_externalauth = 0;
 int gbl_passwords_with_externalauth = 0;
-int gbl_identity_cache_max = 500;
-int gbl_authorization_cache_max = 2000;
+int gbl_identity_cache_max = 1000;
+int gbl_authorization_cache_max = 4000;
 int gbl_authentication_cache_ageout = 900;
 int gbl_authorization_cache_ageout = 600;
 int gbl_cache_authz_perms = 1;
 int gbl_iam_verbosity = 0;
 int gbl_iam_decision_history = 1;
+int gbl_iam_drop_raw_metrics = 0;
 int gbl_use_sp_resource = 1;
 int gbl_upd_key;
 unsigned long long gbl_sqltick;
@@ -372,6 +374,7 @@ int gbl_debug_omit_zap_on_rebuild = 0;
 int gbl_debug_txn_sleep = 0;
 int gbl_debug_skip_constraintscheck_on_insert;
 int gbl_debug_pb_connectmsg_dbname_check = 0;
+int gbl_debug_pb_connectmsg_physrep_check = 0;
 int gbl_debug_pb_connectmsg_gibberish = 0;
 double gbl_query_plan_percentage = 50;
 int gbl_readonly = 0;
@@ -462,7 +465,6 @@ int gbl_selectv_rangechk = 0; /* disable selectv range check by default */
 
 int gbl_sql_tranlevel_preserved = TRANLEVEL_SOSQL;
 int gbl_sql_tranlevel_default = TRANLEVEL_SOSQL;
-int gbl_snapshot_impl = TRANLEVEL_SNAPISOL;
 int gbl_exit_alarm_sec = 300;
 int gbl_test_blkseq_replay_code = 0;
 int gbl_dump_blkseq = 0;
@@ -473,8 +475,6 @@ int gbl_disable_overflow_page_trace = 1;
 int gbl_simulate_rowlock_deadlock_interval = 0;
 int gbl_enable_berkdb_retry_deadlock_bias = 0;
 int gbl_enable_cache_internal_nodes = 1;
-int gbl_use_modsnap_for_snapshot = 0;
-int gbl_modsnap_asof = 0;
 int gbl_rep_process_txn_time = 0;
 int gbl_utxnid_log = 1;
 int gbl_test_commit_lsn_map = 0;
@@ -514,7 +514,8 @@ double gbl_sql_cost_error_threshold = -1;
 int gbl_parallel_recovery_threads = 0;
 
 int gbl_fdb_resolve_local = 0;
-int gbl_fdb_allow_cross_classes = 0;
+char *gbl_fdb_resolve_tier = NULL;
+int gbl_fdb_class_override_spew_limit = 100;
 uint64_t gbl_sc_headroom = 10;
 /*---COUNTS---*/
 long n_qtrap;
@@ -546,7 +547,6 @@ int gbl_rowlocks = 0;
 int gbl_disable_tagged_api = 1;
 int gbl_disable_tagged_api_writes = 1;
 int gbl_serializable = 0; // Just for bookkeeping
-int gbl_snapisol = 0;
 int gbl_update_shadows_interval = 0;
 int gbl_lowpri_snapisol_sessions = 0;
 int gbl_support_sock_luxref = 1;
@@ -599,8 +599,6 @@ extern int bdb_osql_log_repo_init(int *bdberr);
 extern void set_stop_mempsync_thread();
 extern void bdb_prepare_close(bdb_state_type *bdb_state);
 extern void bdb_stop_recover_threads(bdb_state_type *bdb_state);
-
-extern int get_commit_lsn_map_switch_value();
 
 int gbl_use_plan = 1;
 
@@ -3094,6 +3092,13 @@ int repopulate_lrl(const char *p_lrl_fname_out)
         return -1;
     }
 
+    /* copy resource files (e.g. translisten .cfg, SP .jar) into the out dir;
+     * rewrite_lrl_un_llmeta() rewrites the "resource" lines to point at them */
+    if (dump_qresources(p_data->lrl_fname_out_dir) < 0) {
+        free(p_data);
+        return -1;
+    }
+
     int has_tp = dump_timepartitions(p_data->lrl_fname_out_dir, thedb->envname,
                                      TIMEPART_FILE_NAME);
     if (has_tp < 0) {
@@ -4176,10 +4181,8 @@ static int init(int argc, char **argv)
 
     disttxn_init_recover_prepared();
 
-    if (!gbl_exit && gbl_modsnap_asof) {
+    if (!gbl_exit) {
         bdb_gbl_asof_modsnap_init(thedb->bdb_env);
-    } else {
-        logmsg(LOGMSG_INFO, "snapisol is not running\n");
     }
 
     /* We grab alot of genids in the process of opening llmeta */
@@ -4412,8 +4415,7 @@ static int init(int argc, char **argv)
         add_schema_change_tables();
 
         bdb_attr_set(thedb->bdb_attr, BDB_ATTR_PAGE_ORDER_TABLESCAN, 0);
-        bdb_attr_set(thedb->bdb_attr, BDB_ATTR_SNAPISOL, 1);
-        gbl_snapisol = 1;
+        bdb_attr_set(thedb->bdb_attr, BDB_ATTR_LLOG, 1);
     }
 
     /* This runs logical recovery.  */
@@ -4454,6 +4456,11 @@ static int init(int argc, char **argv)
 
         llmeta_set_lua_funcs(s);
         llmeta_set_lua_funcs(a);
+
+        /* copy resource files (e.g. queue .cfg) into the db dir,
+         * rewrite_lrl_remove_tables() then repoints the "resource" lines at these local copies. */
+        if (dump_qresources(thedb->basedir) < 0)
+            logmsg(LOGMSG_WARN, "failed to copy one or more resource files into %s\n", thedb->basedir);
 
         /* remove table defs from and add use_llmeta to the lrl file */
         if (rewrite_lrl_remove_tables(getresourcepath("lrl"))) {
@@ -6460,7 +6467,7 @@ retry_tran:
     case LLMETA_ROWLOCKS_ENABLED:
     case LLMETA_ROWLOCKS_ENABLED_MASTER_ONLY:
         gbl_rowlocks = 1;
-        gbl_sql_tranlevel_default = gbl_snapshot_impl;
+        gbl_sql_tranlevel_default = TRANLEVEL_SNAPISOL;
     case LLMETA_ROWLOCKS_DISABLED:
         gbl_rowlocks = 0;
         gbl_sql_tranlevel_default = gbl_sql_tranlevel_preserved;

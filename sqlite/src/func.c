@@ -1128,11 +1128,11 @@ static void comdb2SnapshotLsnFunc(
   struct sqlclntstate *clnt = get_sql_clnt();
   char lsn[MAX_LSN_STR];
   int sz = 0;
-  if (clnt != NULL && clnt->dbtran.mode == TRANLEVEL_MODSNAP) {
+  if (clnt != NULL && clnt->dbtran.mode == TRANLEVEL_SNAPISOL) {
     sz = snprintf(lsn, sizeof(lsn), "{%d:%d}",
              clnt->modsnap_start_lsn_file,
              clnt->modsnap_start_lsn_offset);
-  } else if (gbl_use_current_lsn_for_non_snapshot) {
+  } else if (gbl_use_current_lsn_for_non_snapshot || (clnt != NULL && clnt->use_current_lsn_for_snapshot)) {
     DB_LSN curlsn;
     __log_txn_lsn(thedb->bdb_env->dbenv, &curlsn, NULL, NULL);
     sz = snprintf(lsn, sizeof(lsn), "{%d:%d}", curlsn.file, curlsn.offset);

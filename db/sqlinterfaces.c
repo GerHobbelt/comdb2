@@ -134,7 +134,6 @@ extern hash_t *gbl_fingerprint_hash;
 extern pthread_mutex_t gbl_fingerprint_hash_mu;
 extern int gbl_alternate_normalize;
 extern int gbl_typessql;
-extern int gbl_modsnap_asof;
 extern int gbl_2pc;
 
 /* Once and for all:
@@ -610,7 +609,6 @@ char *tranlevel_tostr(int lvl)
     case TRANLEVEL_RECOM:
         return "READ COMMITTED";
     case TRANLEVEL_SNAPISOL:
-    case TRANLEVEL_MODSNAP:
         return "SNAPSHOT";
     case TRANLEVEL_SERIAL:
         return "SERIALIZABLE";
@@ -1349,7 +1347,7 @@ static void sql_statement_done(struct sql_thread *thd, struct reqlogger *logger,
         if (have_fingerprint)
             add_fingerprint_to_rawstats(clnt->rawnodestats, fingerprint, cost,
                                         rows, time);
-        update_api_history(clnt);
+        update_api_history(clnt->rawnodestats, clnt->api_driver_name, clnt->api_driver_version);
     }
 
     reset_sql_steps(thd);
@@ -1495,7 +1493,7 @@ static int retrieve_snapshot_info(char *sql, char *tzname)
                             return -1;
                         } else {
                             long long lcl_ret = flibc_ntohll(ret);
-                            if (gbl_modsnap_asof && bdb_is_timestamp_recoverable(thedb->bdb_env, lcl_ret) <= 0) {
+                            if (bdb_is_timestamp_recoverable(thedb->bdb_env, lcl_ret) <= 0) {
                                 logmsg(LOGMSG_ERROR,
                                        "No log file to maintain "
                                        "snapshot epoch %lld\n",
@@ -1810,7 +1808,7 @@ int handle_sql_begin(struct sqlthdstate *thd, struct sqlclntstate *clnt,
 
     /* Latch the last commit LSN */
     assert(!clnt->modsnap_in_progress);
-    if (clnt->dbtran.mode == TRANLEVEL_MODSNAP && (populate_modsnap_state(clnt) != 0)) {
+    if (clnt->dbtran.mode == TRANLEVEL_SNAPISOL && (populate_modsnap_state(clnt) != 0)) {
         rc = SQLITE_INTERNAL;
         goto done;
     }
@@ -1921,15 +1919,11 @@ inline int replicant_is_able_to_retry(struct sqlclntstate *clnt)
     if (clnt->verifyretry_off || clnt->dbtran.trans_has_sp || clnt->is_participant)
         return 0;
 
-    if ((clnt->dbtran.mode == TRANLEVEL_SNAPISOL ||
-         clnt->dbtran.mode == TRANLEVEL_SERIAL ||
-         clnt->dbtran.mode == TRANLEVEL_MODSNAP) &&
+    if ((clnt->dbtran.mode == TRANLEVEL_SNAPISOL || clnt->dbtran.mode == TRANLEVEL_SERIAL) &&
         !get_asof_snapshot(clnt) && gbl_snapshot_serial_verify_retry)
         return !clnt->sent_data_to_client;
 
-    return clnt->dbtran.mode != TRANLEVEL_SNAPISOL &&
-           clnt->dbtran.mode != TRANLEVEL_SERIAL &&
-           clnt->dbtran.mode != TRANLEVEL_MODSNAP;
+    return clnt->dbtran.mode != TRANLEVEL_SNAPISOL && clnt->dbtran.mode != TRANLEVEL_SERIAL;
 }
 
 static inline int replicant_can_retry_rc(struct sqlclntstate *clnt, int rc)
@@ -1937,17 +1931,21 @@ static inline int replicant_can_retry_rc(struct sqlclntstate *clnt, int rc)
     if (clnt->verifyretry_off || clnt->dbtran.trans_has_sp || clnt->is_participant)
         return 0;
 
-    /* Any isolation level can retry if nothing has been read */
+    /* Any isolation level can retry if nothing has been read by the client.
+     *
+     * Snapshot and serializable transactions can be retried against a new
+     * snapshot. Retrying a point-in-time transaction, however, is pointless
+     * as it will keep failing with the same error. */
     if ((rc == CDB2ERR_NOTSERIAL || rc == CDB2ERR_VERIFY_ERROR) &&
         !clnt->sent_data_to_client && !get_asof_snapshot(clnt) &&
         gbl_snapshot_serial_verify_retry)
         return 1;
 
-    /* Verify error can be retried in reccom or lower */
-    return (rc == CDB2ERR_VERIFY_ERROR) &&
-           (clnt->dbtran.mode != TRANLEVEL_SNAPISOL) &&
-           (clnt->dbtran.mode != TRANLEVEL_SERIAL) && 
-           (clnt->dbtran.mode != TRANLEVEL_MODSNAP);
+    /* Verify errors can always be retried in read committed or lower. Even if
+     * the client read data that could change after retrying, these isolation
+     * levels do not guarantee repeatable reads anyway. */
+    return (rc == CDB2ERR_VERIFY_ERROR) && (clnt->dbtran.mode != TRANLEVEL_SNAPISOL) &&
+           (clnt->dbtran.mode != TRANLEVEL_SERIAL);
 }
 
 static int free_clnt_ddl_context(void *obj, void *arg)
@@ -2008,11 +2006,13 @@ void abort_dbtran(struct sqlclntstate *clnt)
         break;
 
     case TRANLEVEL_RECOM:
-    case TRANLEVEL_MODSNAP:
         recom_abort(clnt);
         break;
 
     case TRANLEVEL_SNAPISOL:
+        snapisol_abort(clnt);
+        break;
+
     case TRANLEVEL_SERIAL:
         serial_abort(clnt);
         if (clnt->arr) {
@@ -2077,8 +2077,7 @@ static int do_commitrollback(struct sqlthdstate *thd, struct sqlclntstate *clnt,
         sql_debug_logf(clnt, __func__, __LINE__, "starting\n");
 
         switch (clnt->dbtran.mode) {
-        case TRANLEVEL_RECOM:
-        case TRANLEVEL_MODSNAP: {
+        case TRANLEVEL_RECOM: {
             /* here we handle the communication with bp */
             if (clnt->ctrl_sqlengine == SQLENG_FNSH_STATE) {
                 rc = recom_commit(clnt, thd->sqlthd, clnt->tzname, 0);
@@ -2138,7 +2137,7 @@ static int do_commitrollback(struct sqlthdstate *thd, struct sqlclntstate *clnt,
                     sql_debug_logf(clnt, __func__, __LINE__,
                                    "serial-txn returns %d\n", rc);
                 } else {
-                    rc = snapisol_commit(clnt, thd->sqlthd, clnt->tzname);
+                    rc = snapisol_commit(clnt, thd->sqlthd, clnt->tzname, 0);
                     sql_debug_logf(clnt, __func__, __LINE__,
                                    "snapshot-txn returns %d\n", rc);
                 }
@@ -2326,6 +2325,8 @@ static int do_commitrollback(struct sqlthdstate *thd, struct sqlclntstate *clnt,
                                 "\"%s\" SOCKSL commit rc=%d replay=%d\n",
                                 (clnt->sql) ? clnt->sql : "(???.)", rc,
                                 clnt->osql.replay);
+                } else if (rc == SQLITE_CLIENT_CHANGENODE && clnt->osql.xerr.errstr[0] == '\0') {
+                    errstat_cat_str(&clnt->osql.xerr, "Transaction is not durable");
                 }
 
                 if (rc) {
@@ -3006,7 +3007,7 @@ static void update_schema_remotes(struct sqlclntstate *clnt,
     }
 
     /* terminate the current statement; we are gonna reprepare */
-    sqlite3_finalize(rec->stmt);
+    stmt_cache_free_vdbe(rec->stmt, clnt);
     rec->stmt = NULL;
     clnt->dbtran.pStmt = NULL;
 }
@@ -3391,7 +3392,7 @@ int get_prepared_stmt(struct sqlthdstate *thd, struct sqlclntstate *clnt,
 {
     curtran_assert_nolocks();
     assert(!clnt->modsnap_in_progress || clnt->in_client_trans);
-    if (clnt->dbtran.mode == TRANLEVEL_MODSNAP && !clnt->modsnap_in_progress && populate_modsnap_state(clnt)) {
+    if (clnt->dbtran.mode == TRANLEVEL_SNAPISOL && !clnt->modsnap_in_progress && populate_modsnap_state(clnt)) {
         return SQLITE_INTERNAL;
     }
     if (gbl_sleep_5s_after_caching_table_versions) {
@@ -3661,7 +3662,7 @@ static void handle_expert_query(struct sqlthdstate *thd,
     int rc;
     char *zErr = 0;
 
-    if (clnt->dbtran.mode == TRANLEVEL_MODSNAP) {
+    if (clnt->dbtran.mode == TRANLEVEL_SNAPISOL) {
         if (clnt->modsnap_in_progress) {
             clear_modsnap_state(clnt);
         }
@@ -3941,7 +3942,7 @@ static int post_sqlite_processing(struct sqlthdstate *thd, struct sqlclntstate *
             write_response(clnt, RESPONSE_ROW_LAST, 0, 0);
         }
     }
-    return 0;
+    return rc;
 }
 
 void _delay_sending_row(void)
@@ -3964,7 +3965,7 @@ void _delay_sending_row(void)
 static int run_stmt(struct sqlthdstate *thd, struct sqlclntstate *clnt,
                     struct sql_state *rec, int *fast_error, struct errstat *err)
 {
-    int rc, t_rc;
+    int rc;
     uint64_t row_id = 0;
     int rowcount = 0;
     int postponed_write = 0;
@@ -4085,11 +4086,7 @@ postprocessing:
         rc = 0;
     /* closing: error codes, postponed write result and so on*/
     post_query_get_cost(thd, clnt);
-    t_rc = post_sqlite_processing(thd, clnt, rec, postponed_write, row_id);
-    if (t_rc != 0 && rc == 0)
-        rc = t_rc;
-
-    return rc;
+    return post_sqlite_processing(thd, clnt, rec, postponed_write, row_id);
 }
 
 static void handle_sqlite_error(struct sqlthdstate *thd,
@@ -4242,10 +4239,15 @@ retry_legacy_remote:
             rc == SQLITE_SCHEMA_PUSH_REMOTE_WRITE) {
             if (rc == SQLITE_SCHEMA_PUSH_REMOTE)
                 rc = handle_fdb_push(clnt, &err);
-            else
-                rc = handle_fdb_push_write(clnt, &err, 0, NULL);
+            else {
+                if (rec.stmt) {
+                    sqlite3_finalize(rec.stmt);
+                    rec.stmt = NULL;
+                }
+                rc = handle_fdb_push_write(clnt, &err, 0, NULL, clnt->sql);
+            }
             if (rc == -2) {
-                logmsg(LOGMSG_ERROR, "QUERY %s disable push\n", clnt->sql);
+                logmsg(LOGMSG_WARN, "QUERY %s disable push\n", clnt->sql);
                 /* remote server does not support proxy, retry without */
                 clnt->disable_fdb_push = 1;
                 goto retry_legacy_remote;
@@ -4485,14 +4487,15 @@ int done_cb_evbuffer(struct sqlclntstate *clnt)
         return -1;
     }
     if (clnt->osql.replay == OSQL_RETRY_DO) {
-        plugin_func *save_cb = clnt->done_cb;
-        clnt->done_cb = NULL;
-        int rc  = srs_tran_replay_inline(clnt);
-        if (rc && !clnt->query_rc) {
-            clnt->query_rc = rc;
+        int rc = srs_tran_replay_prepare(clnt);
+        if (rc == RC_INTERNAL_RETRY) {
+            return rc;
         }
-        clnt->done_cb = save_cb;
-    } else if (clnt->osql.history && clnt->ctrl_sqlengine == SQLENG_NORMAL_PROCESS) {
+    }
+    if (clnt->osql.replay != OSQL_RETRY_NONE) {
+        osql_set_replay(__FILE__, __LINE__, clnt, OSQL_RETRY_NONE);
+    }
+    if (clnt->osql.history && clnt->ctrl_sqlengine == SQLENG_NORMAL_PROCESS) {
         srs_tran_destroy(clnt);
     }
     Pthread_mutex_lock(&lru_evbuffers_mtx); /* protect log_long_running_stmts_evbuffer() */
@@ -4659,7 +4662,7 @@ static int execute_verify_indexes(struct sqlthdstate *thd, struct sqlclntstate *
             else
                 stmt_cache_add_new_entry(thd->stmt_cache, clnt->sql, 0, stmt, clnt);
         } else {
-            sqlite3_finalize(stmt);
+            stmt_cache_free_vdbe(stmt, clnt);
         }
         return rc;
     }
@@ -4670,7 +4673,7 @@ static int execute_verify_indexes(struct sqlthdstate *thd, struct sqlclntstate *
         else
             stmt_cache_add_new_entry(thd->stmt_cache, clnt->sql, 0, stmt, clnt);
     } else {
-        sqlite3_finalize(stmt);
+        stmt_cache_free_vdbe(stmt, clnt);
     }
 
     clnt->has_sqliterow = 0;
@@ -4860,6 +4863,17 @@ void sqlengine_work_appsock(struct sqlthdstate *thd, struct sqlclntstate *clnt)
 
     assert(clnt->dbtran.pStmt == NULL);
 
+    if (clnt->osql.replay == OSQL_RETRY_DO && !clnt->osql.in_replay_nested) {
+        if (srs_tran_replay(clnt) == RC_INTERNAL_RETRY) {
+            /* Another iteration was scheduled on a new worker.
+             * That worker now owns the clnt; do NOT signal_clnt_as_done
+             * here or it would race with the new worker's enqueue. */
+            thrman_setid(thrman_self(), "[done]");
+            return;
+        }
+        goto done;
+    }
+
     /* everything going in is cursor based */
     int rc = get_curtran(thedb->bdb_env, clnt);
     if (rc) {
@@ -4901,10 +4915,6 @@ void sqlengine_work_appsock(struct sqlthdstate *thd, struct sqlclntstate *clnt)
         clnt->query_rc = execute_sql_query(thd, clnt);
     }
 
-    if (clnt->sql_ref) {
-        put_ref(&clnt->sql_ref);
-    }
-
     osql_shadtbl_done_query(thedb->bdb_env, clnt);
     thrman_setfd(thd->thr_self, -1);
 
@@ -4917,6 +4927,12 @@ void sqlengine_work_appsock(struct sqlthdstate *thd, struct sqlclntstate *clnt)
         logmsg(LOGMSG_ERROR, "%s: unable to destroy a CURSOR transaction!\n", __func__);
     }
     clnt->osql.timings.query_finished = osql_log_time();
+
+done:
+    if (clnt->sql_ref) {
+        put_ref(&clnt->sql_ref);
+    }
+
     osql_log_time_done(clnt);
     clnt_change_state(clnt, CONNECTION_IDLE);
     debug_close_clnt(clnt);
@@ -4940,6 +4956,15 @@ static void sqlengine_work_appsock_pp(struct thdpool *pool, void *work,
     case THD_FREE:
         /* we just mark the client done here, with error */
         clnt->query_rc = CDB2ERR_IO_ERROR;
+        /* A parked verify-retry is being aborted: done_cb was stashed in
+         * save_cb by srs_tran_replay_prepare (osql_srs.c). Restore it and stop
+         * the replay, otherwise signal_clnt_as_done dead-ends on wait_cond and
+         * the newsql connection is never torn down. */
+        if (!clnt->done_cb && clnt->save_cb) {
+            clnt->done_cb = clnt->save_cb;
+            clnt->save_cb = NULL;
+            osql_set_replay(__FILE__, __LINE__, clnt, OSQL_RETRY_NONE);
+        }
         signal_clnt_as_done(clnt);
         break;
     }
@@ -5284,7 +5309,7 @@ void cleanup_clnt(struct sqlclntstate *clnt)
     }
     _free_set_commands(clnt);
     if (clnt->rawnodestats) {
-        release_node_stats(clnt->argv0, clnt->stack, clnt->origin);
+        release_node_stats(clnt->origin_argv0 ? clnt->origin_argv0 : clnt->argv0, clnt->stack, clnt->origin);
         clnt->rawnodestats = NULL;
     }
     close_sp(clnt);
@@ -5445,7 +5470,7 @@ void reset_clnt(struct sqlclntstate *clnt, int initial)
     clnt_try_enable_logdel(clnt);
 
     if (clnt->rawnodestats) {
-        release_node_stats(clnt->argv0, clnt->stack, clnt->origin);
+        release_node_stats(clnt->origin_argv0 ? clnt->origin_argv0 : clnt->argv0, clnt->stack, clnt->origin);
         clnt->rawnodestats = NULL;
     }
     clnt->recno = 1;
@@ -5504,6 +5529,7 @@ void reset_clnt(struct sqlclntstate *clnt, int initial)
     clnt->sqlite_errstr = NULL;
     clnt->want_stored_procedure_trace = 0;
     clnt->verifyretry_off = 0;
+    clnt->use_current_lsn_for_snapshot = 0;
     clnt->is_expert = 0;
     clnt->is_fast_expert = 0;
 
@@ -5921,17 +5947,15 @@ static int execute_sql_query_offload_inner_loop(struct sqlclntstate *clnt,
             computing!
             Get the LOCK!
             */
-            if (clnt->dbtran.mode == TRANLEVEL_RECOM ||
-                clnt->dbtran.mode == TRANLEVEL_SERIAL ||
-                clnt->dbtran.mode == TRANLEVEL_MODSNAP) {
+            if (clnt->dbtran.mode == TRANLEVEL_RECOM || clnt->dbtran.mode == TRANLEVEL_SERIAL ||
+                clnt->dbtran.mode == TRANLEVEL_SNAPISOL) {
                 Pthread_mutex_lock(&clnt->dtran_mtx);
             }
 
             ret = next_row(clnt, stmt);
 
-            if (clnt->dbtran.mode == TRANLEVEL_RECOM ||
-                clnt->dbtran.mode == TRANLEVEL_SERIAL ||
-                clnt->dbtran.mode == TRANLEVEL_MODSNAP) {
+            if (clnt->dbtran.mode == TRANLEVEL_RECOM || clnt->dbtran.mode == TRANLEVEL_SERIAL ||
+                clnt->dbtran.mode == TRANLEVEL_SNAPISOL) {
                 Pthread_mutex_unlock(&clnt->dtran_mtx);
             }
 

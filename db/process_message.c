@@ -92,12 +92,10 @@ extern int gbl_reallyearly;
 extern int gbl_udp;
 extern int gbl_prefault_udp;
 extern int gbl_prefault_latency;
-extern int gbl_use_modsnap_for_snapshot;
 extern int gbl_force_incoherent;
 extern int gbl_force_incoherent_master;
+extern int gbl_utxnid_log;
 extern struct thdpool *gbl_verify_thdpool;
-
-extern int get_commit_lsn_map_switch_value();
 
 void debug_bulktraverse_data(char *tbl);
 
@@ -220,6 +218,7 @@ static const char *HELP_STAT[] = {
     "stat switch                - show switch statuses",
     "stat clnt [#] [rates|totals]- show per client request stats",
     "stat mtrap                 - show mtrap system stats",
+    "stat auth                  - auth cache sizing stats (authn/authz evictions)",
     "stat dohsql                - show distributed sql stats",
     "stat oldfile               - dump oldfile hash",
     "dmpl                       - dump threads",
@@ -1381,6 +1380,10 @@ clipper_usage:
     else if (tokcmp(tok, ltok, "destroy_sql_pool") == 0) {
         char zPoolName[PATH_MAX];
         tok = segtok(line, lline, &st, &ltok);
+        if (ltok >= PATH_MAX) {
+            logmsg(LOGMSG_USER, "pool name too long. Max: %d\n", PATH_MAX - 1);
+            return -1;
+        }
         if (ltok != 0) {
             tokcpy(tok, ltok, zPoolName);
             rc = destroy_sql_pool(zPoolName, SQL_POOL_STOP_TIMEOUT_US);
@@ -1746,6 +1749,13 @@ clipper_usage:
             blob_print_stats();
         } else if (tokcmp(tok, ltok, "compr") == 0) {
             compr_print_stats();
+        } else if (tokcmp(tok, ltok, "auth") == 0) {
+            extern int gbl_uses_externalauth;
+            extern void (*externalComdb2AuthCacheStat)(void);
+            if (gbl_uses_externalauth && externalComdb2AuthCacheStat)
+                externalComdb2AuthCacheStat();
+            else
+                logmsg(LOGMSG_USER, "external auth not enabled\n");
         } else if (tokcmp(tok, ltok, "resources") == 0) {
             dumpresources();
         } else if (tokcmp(tok, ltok, "signals") == 0) {
@@ -2204,6 +2214,17 @@ clipper_usage:
         tokcpy(tok, ltok, hostname);
         int rtn = physrep_allowed_source(dbname, hostname);
         logmsg(LOGMSG_USER, "physrep_allowed_source dbname=%s hostname=%s rtn=%d\n", dbname, hostname, rtn);
+    } else if (tokcmp(tok, ltok, "revconn_host_is_up") == 0) {
+        char *hostname = NULL;
+        tok = segtok(line, lline, &st, &ltok);
+        if (ltok == 0) {
+            logmsg(LOGMSG_ERROR, "revconn_host_is_up requires hostname\n");
+            return -1;
+        }
+        hostname = alloca(ltok + 1);
+        tokcpy(tok, ltok, hostname);
+        int rtn = physrep_revconn_host_is_up(hostname);
+        logmsg(LOGMSG_USER, "revconn_host_is_up hostname=%s rtn=%d\n", hostname, rtn);
     } else if (tokcmp(tok, ltok, "physrep_force_registration") == 0) {
         extern int gbl_physrep_force_registration;
         logmsg(LOGMSG_USER, "physrep forcing registration, current-value is %d\n", gbl_physrep_force_registration);
@@ -5153,7 +5174,7 @@ clipper_usage:
         else
             logmsg(LOGMSG_USER, "Verify threadpool is not active\n");
     } else if (tokcmp(tok, ltok, "clm_delete_logfile") == 0) {
-        if (get_commit_lsn_map_switch_value()) {
+        if (gbl_utxnid_log) {
             int del_log;
 
             tok = segtok(line, lline, &st, &ltok);
@@ -5167,11 +5188,6 @@ clipper_usage:
         } else {
             logmsg(LOGMSG_USER, "Commit LSN map is not active\n");
         }
-    } else if (tokcmp(tok, ltok, "do_not_use_modsnap_for_snapshot") == 0) {
-        gbl_use_modsnap_for_snapshot = 0;
-        if (gbl_sql_tranlevel_default == gbl_snapshot_impl)
-            gbl_sql_tranlevel_default = TRANLEVEL_SNAPISOL;
-        gbl_snapshot_impl = TRANLEVEL_SNAPISOL;
     } else if (tokcmp(tok, ltok, "del_llmeta_comdb2_seqno") == 0) {
         bdb_del_seqno(NULL);
     } else if (tokcmp(tok, ltok, "clear_sc_history") == 0) {

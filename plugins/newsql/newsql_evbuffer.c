@@ -176,7 +176,8 @@ static void newsql_reset_evbuffer(struct newsql_appdata_evbuffer *appdata)
 static int newsql_done_cb(struct sqlclntstate *clnt)
 {
     struct newsql_appdata_evbuffer *appdata = clnt->appdata;
-    if (sql_done(appdata->writer) == 0) {
+    int rc = sql_done(appdata->writer);
+    if (rc == 0) {
         if (clnt->added_to_hist) {
             clnt->added_to_hist = 0;
         } else {
@@ -184,7 +185,7 @@ static int newsql_done_cb(struct sqlclntstate *clnt)
         }
         appdata->query = NULL;
         evtimer_once(appdata->base, rd_hdr, appdata);
-    } else {
+    } else if (rc < 0) {
         appdata->cleanup_ev = event_new(appdata->base, -1, 0, newsql_cleanup, appdata);
         event_active(appdata->cleanup_ev, 0, 0);
     }
@@ -467,6 +468,8 @@ static void legacy_iq_setup(struct ireq *iq, void *setup_data)
     iq->has_ssl = clnt->plugin.has_ssl(clnt);
     iq->identity = clnt->plugin.get_identity(clnt);
     iq->origin_argv0 = clnt->origin_argv0;
+    iq->api_driver_name = clnt->api_driver_name;
+    iq->api_driver_version = clnt->api_driver_version;
     get_client_origin(iq->corigin, sizeof(iq->corigin), clnt);
 }
 
@@ -1460,20 +1463,21 @@ static void *gethostname_fn(void *arg)
         timersub(&now, &arg->start, &q);
         if (diff.tv_sec) {
             last_report = now;
-            printf("%s  took %lds:%ldms  pending:%d\n", __func__, diff.tv_sec, diff.tv_usec / 1000L, pending);
+            logmsg(LOGMSG_WARN, "%s  took %lds:%ldms  pending:%d\n", __func__, diff.tv_sec, diff.tv_usec / 1000L,
+                   pending);
         } else if (q.tv_sec > 2) {
             last_report = now;
-            printf("%s  took %lds:%ldms  queue:%lds:%ldms  pending:%d\n", __func__,
-                    diff.tv_sec, diff.tv_usec / 1000L, q.tv_sec, q.tv_usec / 1000L, pending);
+            logmsg(LOGMSG_WARN, "%s  took %lds:%ldms  queue:%lds:%ldms  pending:%d\n", __func__, diff.tv_sec,
+                   diff.tv_usec / 1000L, q.tv_sec, q.tv_usec / 1000L, pending);
         } else if (pending > max_pending) {
             last_report = now;
             max_pending = pending;
-            printf("%s  pending:%d\n", __func__, pending);
+            logmsg(LOGMSG_WARN, "%s  pending:%d\n", __func__, pending);
         } else if (pending > 32) {
             timersub(&now, &last_report, &diff);
             if (diff.tv_sec > 10) {
                 last_report = now;
-                printf("%s  pending:%d\n", __func__, pending);
+                logmsg(LOGMSG_WARN, "%s  pending:%d\n", __func__, pending);
             }
         }
         evtimer_once(arg->base, newsql_setup_clnt_evbuffer, arg);

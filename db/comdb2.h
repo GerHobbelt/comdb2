@@ -300,15 +300,18 @@ enum BLOCK_OPS {
     BLOCK2_SNAPISOL = 823,
     BLOCK2_SEQV2 = 824,
     BLOCK2_UPTBL = 825,
+    BLOCK2_DEBUG = 826,
     BLOCK_MAXOPCODE
 
     /* Used for some condensed blockop stats; this should be the number of
      * opcodes that there actually really are. */
     ,
-    NUM_BLOCKOP_OPCODES = 45
+    NUM_BLOCKOP_OPCODES = 46
 };
 
 enum DEBUGREQ { DEBUG_METADB_PUT = 1 };
+
+enum DEBUG_BLOCKOP { DEBUG_QADD_RECNO = 1, DEBUG_QCONSUME = 2 };
 
 enum RCODES {
     RC_OK = 0,                 /* SUCCESS */
@@ -466,8 +469,7 @@ enum transaction_level {
     */
     TRANLEVEL_RECOM = 10,
     TRANLEVEL_SERIAL = 11,
-    TRANLEVEL_SNAPISOL = 12,
-    TRANLEVEL_MODSNAP = 13 /* server flag, client uses SNAPISOL */
+    TRANLEVEL_SNAPISOL = 12
 };
 
 enum RECORD_WRITE_TYPES {
@@ -1509,6 +1511,8 @@ struct ireq {
     int has_ssl;
     void *setup_data;
     char *identity;
+    char *api_driver_name;
+    char *api_driver_version;
     /* REVIEW COMMENTS AT BEGINING OF STRUCT BEFORE ADDING NEW VARIABLES */
 };
 
@@ -1652,6 +1656,7 @@ extern int gbl_unauth_tag_access;
 extern int gbl_uses_externalauth;
 extern int gbl_vtab_externalauth;
 extern int gbl_vtab_externalauth_strict;
+extern int gbl_vtab_externalauth_warn;
 #ifdef COMDB2_TEST
 extern int gbl_uses_simpleauth;
 #endif
@@ -1667,6 +1672,7 @@ extern int gbl_authorization_cache_ageout;
 extern int gbl_cache_authz_perms;
 extern int gbl_iam_verbosity;
 extern int gbl_iam_decision_history;
+extern int gbl_iam_drop_raw_metrics;
 extern int gbl_use_sp_resource;
 extern char* gbl_foreign_metadb;
 extern char* gbl_foreign_metadb_class;
@@ -2185,7 +2191,6 @@ tran_type *trans_start_modsnap(struct ireq *, int trak);
 tran_type *trans_start_serializable(struct ireq *, int trak, int epoch,
                                     int file, int offset, int *error,
                                     int is_ha_retry);
-tran_type *trans_start_snapisol(struct ireq *, int trak, int epoch, int file, int offset, int *error, int is_ha_retry);
 tran_type *trans_start_socksql(struct ireq *, int trak);
 int trans_commit(struct ireq *iq, void *trans, char *source_host);
 int trans_commit_nowait(struct ireq *iq, void *trans, char *source_host);
@@ -2671,6 +2676,7 @@ int lite_get_keys_auxdb(int auxdb, struct ireq *iq, void *firstkey,
 struct bdb_queue_found;
 struct bdb_queue_cursor;
 int dbq_add(struct ireq *iq, void *trans, const void *dta, size_t dtalen);
+int dbq_add_recno(struct ireq *iq, void *trans, uint32_t recno, const void *dta, size_t dtalen);
 int dbq_consume(struct ireq *iq, void *trans, int consumer,
                 const struct bdb_queue_found *fnd);
 int dbq_consume_genid(struct ireq *, void *trans, int consumer, const genid_t);
@@ -2824,6 +2830,7 @@ void addresource(const char *name, const char *filepath);
 const char *getresourcepath(const char *name);
 void dumpresources(void);
 void cleanresources(void);
+int dump_qresources(const char *dir);
 
 /* for the hackery that gets findnext passing "lastgenid" */
 void split_genid(unsigned long long genid, unsigned int *rrn1,
@@ -3341,7 +3348,6 @@ void berkdb_use_malloc_for_regions_with_callbacks(void *mem,
 extern int gbl_rowlocks;
 extern int gbl_disable_tagged_api;
 extern int gbl_disable_tagged_api_writes;
-extern int gbl_snapisol;
 extern int gbl_update_shadows_interval;
 extern int gbl_lowpri_snapisol_sessions;
 extern int gbl_disable_legacy_queues;
@@ -3459,7 +3465,6 @@ extern int gbl_fk_allow_superset_keys;
 extern long long gbl_converted_blocksql_requests;
 extern int gbl_sql_tranlevel_default;
 extern int gbl_sql_tranlevel_preserved;
-extern int gbl_snapshot_impl;
 
 void berkdb_iopool_process_message(char *line, int lline, int st);
 void stop_trickle_threads();

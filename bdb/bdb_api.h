@@ -670,15 +670,11 @@ tran_type *bdb_tran_begin_socksql(bdb_state_type *, int trak, int *bdberr);
 tran_type *bdb_tran_begin_readcommitted(bdb_state_type *, int trak,
                                         int *bdberr);
 
-tran_type *bdb_tran_begin_modsnap(bdb_state_type *, int trak,
-                                        int *bdberr);
+tran_type *bdb_tran_begin_modsnap(bdb_state_type *, int trak, int *bdberr);
 
 tran_type *bdb_tran_begin_serializable(bdb_state_type *bdb_state, int trak,
                                        int *bdberr, int epoch, int file,
                                        int offset, int is_ha_retry);
-tran_type *bdb_tran_begin_snapisol(bdb_state_type *bdb_state, int trak,
-                                   int *bdberr, int epoch, int file, int offset,
-                                   int is_ha_retry);
 
 /* return log bytes written so far for this transaction */
 uint64_t bdb_tran_logbytes(tran_type *tran);
@@ -916,6 +912,8 @@ int bdb_queue_consumer(bdb_state_type *bdb_state, int consumer, int active,
 /* add an item to the end of the queue. */
 int bdb_queue_add(bdb_state_type *bdb_state, tran_type *tran, const void *dta,
                   size_t dtalen, int *bdberr, unsigned long long *out_genid);
+int bdb_queue_add_recno(bdb_state_type *bdb_state, tran_type *tran, uint32_t recno, const void *dta, size_t dtalen,
+                        int *bdberr, unsigned long long *out_genid);
 
 /* add/consume dummy records to aid extent reclaimation.  winner of the
  * May 2006 "Most Absurd Hack" award. */
@@ -1609,6 +1607,7 @@ int bdb_bulk_import_copy_cmd_add_tmpdir_filenames(
 
 int bdb_rename_file_versioning_table(bdb_state_type *bdb_state, tran_type *tran,
                                      char *newtblname, int *bdberr);
+int bdb_reload_file_versions(bdb_state_type *bdb_state, tran_type *tran, int *bdberr);
 void bdb_remove_prefix(bdb_state_type *bdb_state);
 
 void *bdb_del_list_new(int *bdberr);
