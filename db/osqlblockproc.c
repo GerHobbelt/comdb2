@@ -56,6 +56,7 @@
 #include "gettimeofday_ms.h"
 #include "eventlog.h"
 #include <disttxn.h>
+#include "memory_sync.h"
 
 extern int gbl_reorder_idx_writes;
 extern uint32_t gbl_max_time_per_txn_ms;
@@ -1334,45 +1335,244 @@ static void osql_cache_selectv(blocksql_tran_t *tran, char *rpl, int rpllen, int
     }
 }
 
+static schema_change_status *_create_sc_status(struct ireq *iq, struct schema_change_type *sc)
+{
+    schema_change_status *ret = calloc(1, sizeof(schema_change_status));
+    if (!ret)
+        return NULL;
+    Pthread_mutex_init(&ret->mtx, NULL);
+    Pthread_cond_init(&ret->cond, NULL);
+    /* copy now, while sc is guaranteed live: by the time an error is signalled,
+     * start_schema_change_tran() may already have freed sc */
+    strncpy0(ret->tablename, sc->tablename, sizeof(ret->tablename));
+    listc_abl(&iq->scs_status, ret);
+    MEMORY_SYNC;
+
+    return ret;
+}
+
+static void _destroy_sc_status(struct ireq *iq, struct schema_change_status *status)
+{
+    listc_rfl(&iq->scs_status, status);
+    Pthread_mutex_destroy(&status->mtx);
+    Pthread_cond_destroy(&status->cond);
+    free(status);
+}
+
+void init_ireq_sc_state(struct ireq *iq)
+{
+    listc_init(&iq->scs_status, offsetof(struct schema_change_status, lnk));
+    Pthread_mutex_init(&iq->sc_pending_mtx, NULL);
+    iq->sc_state_inited = IREQ_SC_STATE_INITED;
+}
+
+void init_ireq_sc_state_once(struct ireq *iq)
+{
+    if (iq->sc_state_inited == IREQ_SC_STATE_INITED)
+        return;
+    init_ireq_sc_state(iq);
+}
+
+void check_ireq_sc_state_clean(struct ireq *iq)
+{
+    struct schema_change_status *status, *tmp;
+    int locked;
+
+    /* this ireq was never used for a schema change */
+    if (iq->sc_state_inited != IREQ_SC_STATE_INITED)
+        return;
+
+    /* sample the mutex; if we got it, we know nobody else holds it */
+    locked = (pthread_mutex_trylock(&iq->sc_pending_mtx) != 0);
+    if (!locked)
+        Pthread_mutex_unlock(&iq->sc_pending_mtx);
+
+    if (iq->scs_status.count == 0 && !locked)
+        return;
+
+    logmsg(LOGMSG_ERROR, "%s: dirty ireq %p opcode %d: scs_status.count=%d mtx_locked=%d\n", __func__, iq, iq->opcode,
+           iq->scs_status.count, locked);
+    if (gbl_abort_on_dirty_ireq_release)
+        abort();
+
+    /* repair, so that whoever gets this ireq next starts clean */
+    LISTC_FOR_EACH_SAFE(&iq->scs_status, status, tmp, lnk)
+    {
+        _destroy_sc_status(iq, status);
+    }
+
+    /* we cannot unlock a mutex this thread does not own, so retire it instead:
+     * clearing the flag makes the next init_ireq_sc_state_once() build a new one
+     */
+    if (locked)
+        iq->sc_state_inited = 0;
+}
+
 /**
- * Apply all schema changes and wait for them to finish
+ * Run the first part of the schema change (do_XX)
+ * NOTE:
+ *  - during normal run, pscs contains the list of schema change objects sent by replicant and stored in osqlsession
+ * object
+ *  - during resume run, pscs contains a malloced list (there is no osqlsession) of schema changes recovered from the
+ * persistent sclist
  */
-int bplog_schemachange_run(struct ireq *iq, uuid_t uuid, void *pscs)
+static int bplog_schemachange_run(struct ireq *iq, uuid_t uuid, void *pscs)
 {
     LISTC_T(struct schema_change_type) *scs = pscs;
     struct schema_change_type *sc, *tmp;
+    schema_change_status *status;
     int rc = 0;
 
     /* save this in iq for early sc aborts */
     comdb2uuidcpy(iq->scs_uuid, uuid);
 
-    /* run the asynchronous (do_XX) part of the schema changes */
+    /* Decide up front - before anything can be dispatched - whether this ireq
+     * can end up with more than one writer of iq->sc / iq->sc_pending.  A
+     * resumed partition merge runs in its own thread, so with two or more
+     * schema changes in the transaction one can still be running while the next
+     * is processed.  With a single schema change that cannot happen and
+     * sc_pending_mtx is not needed.  Computed here, never from inside the loop,
+     * so a thread already dispatched can never observe a stale value. */
+    iq->sc_shared = (scs->count > 1);
+
+    /* run the asynchronous (do_XX) part of the schema changes;
+     * this will have the successfully started linked in iq->sc_pending;
+     * if an error is encounted, the unstarted sc-s are freed here, while
+     * the sc_pending liked ones are cleared by backout process in the caller
+     */
     LISTC_FOR_EACH_SAFE(scs, sc, tmp, scs_lnk) {
-        char tablename[MAXTABLELEN];
-        iq->sc = sc;
-        iq->sc->iq = iq;
-        /* remove this from session, cleanup will be done by bp writer;
-         * do it before processing, which frees sc on failure */
-        listc_rfl(scs, sc);
-        strncpy0(tablename, sc->tablename, sizeof(tablename));
-        rc = osql_process_schemachange(sc, uuid);
-        if (rc) {
-            logmsg(LOGMSG_DEBUG, "schema change %s returns rc %d\n", tablename, rc);
-            break;
+        listc_rfl(scs, sc); /* take ownership of sc */
+        if (!rc) {
+            sc->status = status = _create_sc_status(iq, sc);
+            if (!sc->status) {
+                logmsg(LOGMSG_ERROR, "Failed to create sc status %s\n", sc->tablename);
+                errstat_set_rcstrf(&iq->errstat, rc = ERR_SC, "Failed to create sc status %s", sc->tablename);
+                free_schema_change_type(sc);
+                continue;
+            }
+            iq->sc = sc;
+            iq->sc->iq = iq;
+            char tablename[MAXTABLELEN];
+            strncpy0(tablename, sc->tablename, sizeof(tablename));
+            /* following this call, sc is either in sc_pending or freed */
+            rc = osql_process_schemachange(sc, uuid);
+            if (rc) {
+                logmsg(LOGMSG_ERROR, "%s ERR_SC %s\n", tablename, status->xerr.errstr);
+                errstat_set_rcstrf(&iq->errstat, rc = ERR_SC, "ERR_SC %s", status->xerr.errstr);
+                continue;
+            }
+        } else {
+            /* if we had an error, and we have schema changes not submitted,
+             * free them here;
+             * the others, they are either freed early on or queued in
+             * iq->sc_pending, where will be cleaned by backup followup
+             */
+            free_schema_change_type(sc);
         }
     }
 
     return rc;
 }
 
-/* wait for all schema changes to finish */
+/* returns 1 if every schema change handed off has signaled its status, i.e.
+ * no thread (a resumed partition merge) can still be using iq
+ */
+static int _sc_statuses_done(struct ireq *iq)
+{
+    struct schema_change_status *status;
+    int done = 1;
+
+    LISTC_FOR_EACH(&iq->scs_status, status, lnk)
+    {
+        Pthread_mutex_lock(&status->mtx);
+        done = status->async_done;
+        Pthread_mutex_unlock(&status->mtx);
+        if (!done)
+            break;
+    }
+    return done;
+}
+
+/* stop live schema change writes to the new table */
+static void _sc_live_off(struct schema_change_type *sc)
+{
+    live_sc_off(sc->db);
+    while (sc->logical_livesc) {
+        usleep(200);
+    }
+    if (sc->db->sc_live_logical) {
+        bdb_clear_logical_live_sc(sc->db->handle, 1);
+        sc->db->sc_live_logical = 0;
+    }
+}
+
+/* a master downgrade caught this schema change: release the in-memory state
+ * and free the sc, but leave persistent and replicated changes (llmeta, new
+ * btree-s) so that the new master can resume it
+ */
+static void _sc_release_on_downgrade(struct ireq *iq, struct schema_change_type *sc)
+{
+    /* this can happen for multiddl, if one table finished do_ddl
+     * while the second table was caught by downgrade
+     */
+    if (sc->newdb && sc->newdb->handle) {
+        int bdberr = 0;
+        _sc_live_off(sc);
+        sc_set_downgrading(sc);
+        if (!sc->newdb_borrowed) {
+            bdb_close_only(sc->newdb->handle, &bdberr);
+            freedb(sc->newdb);
+        }
+        sc->newdb = NULL;
+    }
+    /*
+     * This can happen if
+     * 1. a table is caught by downgrade during do_ddl
+     *      (in which case newdb will have been cleaned in do_schema_change_tran_int())
+     * 2. a table finished do_ddl and another got caught by a downgrade
+     *      (in which case newdb was freed in the block above)
+     */
+    sc_set_running(iq, sc, sc->tablename, 0, gbl_myhostname, time(NULL), __func__, __LINE__);
+    free_schema_change_type(sc);
+}
+
+/* wait for all schema changes to finish;
+ * at this point any running schema change is linked in iq->sc_pending
+ */
 int bplog_schemachange_wait(struct ireq *iq, int rc)
 {
     struct schema_change_type *sc;
+    struct schema_change_status *status, *tmp;
+
+    /* lets free the status here, if any */
+    LISTC_FOR_EACH_SAFE(&iq->scs_status, status, tmp, lnk)
+    {
+        Pthread_mutex_lock(&status->mtx);
+        if (!status->async_done) {
+            /* Not expected on this path: every osql_process_schemachange()
+             * sub-path signals its status before returning.  The one that
+             * dispatches a thread instead - the partition merge resume - is
+             * waited on by resume_sc_multiddl_txn_finalize_thd(), not here.
+             *
+             * Wait rather than assert.  asserts are compiled out of the default
+             * RelWithDebInfo build (-DNDEBUG), so an unsignalled status would
+             * silently be destroyed here while the thread that owns it still
+             * holds sc->status and is going to call _signal_sc_done() on it -
+             * a write to a freed mutex.  Blocking keeps that safe, and the
+             * warning makes the situation visible instead of silent.
+             */
+            logmsg(LOGMSG_WARN, "%s: waiting for async schema change on table %s to finish\n", __func__,
+                   status->tablename);
+            do {
+                Pthread_cond_wait(&status->cond, &status->mtx);
+            } while (!status->async_done);
+        }
+        Pthread_mutex_unlock(&status->mtx);
+        _destroy_sc_status(iq, status);
+    }
 
     iq->sc = sc = iq->sc_pending;
     iq->sc_pending = NULL;
-
     while (sc != NULL) {
         Pthread_mutex_lock(&sc->mtx);
         sc->nothrevent = 1;
@@ -1417,40 +1617,10 @@ int bplog_schemachange_wait(struct ireq *iq, int rc)
         sc = iq->sc_pending;
         while (sc != NULL) {
             next = sc->sc_next;
-            /* this can happen for multiddl, if one table finished do_ddl
-             * while the second table was caught by downgrade
-             */
-            if (sc->newdb && sc->newdb->handle) {
-                int bdberr = 0;
-                live_sc_off(sc->db);
-                while (sc->logical_livesc) {
-                    usleep(200);
-                }
-                if (sc->db->sc_live_logical) {
-                    bdb_clear_logical_live_sc(sc->db->handle, 1);
-                    sc->db->sc_live_logical = 0;
-                }
-                if (rc == ERR_NOMASTER) {
-                        sc_set_downgrading(sc);
-                        if (!sc->newdb_borrowed) {
-                            bdb_close_only(sc->newdb->handle, &bdberr);
-                            freedb(sc->newdb);
-                        }
-                        sc->newdb = NULL;
-                }
-            }
-            if (rc == ERR_NOMASTER) {
-                /*
-                 * This can happen if
-                 * 1. a table is caught by downgrade during do_ddl
-                 *      (in which case newdb will have been cleaned in do_schema_change_tran_int())
-                 * 2. a table finished do_ddl and another got caught by a downgrade
-                 *      (in which case newdb was freed in the block above)
-                 */
-                sc_set_running(iq, sc, sc->tablename, 0, gbl_myhostname,
-                               time(NULL), __func__, __LINE__);
-                free_schema_change_type(sc);
-            }
+            if (rc == ERR_NOMASTER)
+                _sc_release_on_downgrade(iq, sc);
+            else if (sc->newdb && sc->newdb->handle)
+                _sc_live_off(sc);
             sc = next;
         }
         if (rc == ERR_NOMASTER) {
@@ -1495,6 +1665,11 @@ int bplog_schemachange(struct ireq *iq)
 
     rc = bplog_schemachange_run(iq, iq->sorese->uuid, &iq->sorese->scs);
 
+    /* this will handle the schema changes that were submitted and
+     * are now hanging in iq->sc_pending
+     */
+
+    /* TODO: review rc and replace that with iq->errstat */
     return bplog_schemachange_wait(iq, rc);
 }
 
@@ -1522,18 +1697,17 @@ int get_schema_change_txns(struct ireq *iq, tran_type **logi,
     return 0;
 }
 
-void *resume_sc_multiddl_txn_finalize(void *p)
+/* downgraded is set by the caller if a schema change already reported a master
+ * downgrade through its status */
+static int _resume_sc_multiddl_txn_finalize(struct ireq *iq, int downgraded)
 {
-    comdb2_name_thread(__func__);
-    bdb_thread_event(thedb->bdb_env, BDBTHR_EVENT_START);
-
-    struct ireq *iq = (struct ireq*)p;
-    struct schema_change_type *sc;
+    struct schema_change_type *sc, *next;
     tran_type *parent_trans = NULL;
     int error = 0;
     uuid_t uuid;
+    int rc = 0;
 
-    comdb2uuidcpy(uuid, iq->sc_pending->uuid);
+    comdb2uuidcpy(uuid, iq->scs_uuid);
 
     iq->sc = sc = iq->sc_pending;
     iq->sc_pending = NULL;
@@ -1546,6 +1720,10 @@ void *resume_sc_multiddl_txn_finalize(void *p)
         if (sc->sc_rc == SC_OK) {
             sc->sc_next = iq->sc_pending;
             iq->sc_pending = sc;
+        } else if (sc->sc_rc == SC_MASTER_DOWNGRADE) {
+            logmsg(LOGMSG_ERROR, "%s: shard '%s' caught by master downgrade\n", __func__, sc->tablename);
+            _sc_release_on_downgrade(iq, sc);
+            downgraded = 1;
         } else {
             logmsg(LOGMSG_ERROR, "%s: shard '%s', rc %d\n", __func__,
                    sc->tablename, sc->sc_rc);
@@ -1558,23 +1736,49 @@ void *resume_sc_multiddl_txn_finalize(void *p)
         sc = iq->sc;
     }
     iq->sc_locked = 0;
-    iq->osql_flags |= OSQL_FLAGS_SCDONE;
     iq->sc_tran = NULL;
     iq->sc_logical_tran = NULL;
 
-    if (error) {
+    if (downgraded) {
+        /* a downgrade is resumable: release the rest like bplog_schemachange_wait
+         * does for ERR_NOMASTER, before backout touches them, and abort without
+         * SCDONE so the abort callback keeps the sc list for the new master
+         */
+        logmsg(LOGMSG_ERROR, "%s: master downgrade, leaving schema change to the new master\n", __func__);
+        sc = iq->sc_pending;
+        iq->sc_pending = NULL;
+        while (sc != NULL) {
+            next = sc->sc_next;
+            _sc_release_on_downgrade(iq, sc);
+            sc = next;
+        }
+        iq->osql_flags &= ~OSQL_FLAGS_SCDONE;
+        rc = ERR_NOMASTER;
+        goto abort_sc;
+    }
+    iq->osql_flags |= OSQL_FLAGS_SCDONE;
+
+    /* early error takes precedence here, i.e. not being able to submit all schema changes;
+     * we detect that by setting iq->errstat.errval
+     * if that is 0, it means all the schema changes were submitted; in that case, we check
+     * their global rc determined above to see if we failed or not
+     */
+    if (iq->errstat.errval) {
         logmsg(LOGMSG_ERROR, "%s: Aborting schema change because of errors\n",
                __func__);
+        /* TODO: do we need to use iq->errstat.errstr here? */
+        rc = iq->errstat.errval;
+        goto abort_sc;
+    } else if (error) {
+        logmsg(LOGMSG_ERROR, "%s: Aborting schema change because of errors\n", __func__);
+        rc = ERR_SC;
         goto abort_sc;
     }
 
-    int rc;
     if ((rc = get_schema_change_txns(iq, &iq->sc_logical_tran, &parent_trans,
                                      &iq->sc_tran))) {
-        logmsg(LOGMSG_ERROR,
-               "%s:%d failed to start schema change transaction\n", __func__,
-               -rc);
-        rc = -1;
+        logmsg(LOGMSG_ERROR, "%s:%d failed to start schema change transaction\n", __func__, rc);
+        rc = ERR_SC;
         goto abort_sc;
     }
 
@@ -1607,14 +1811,14 @@ void *resume_sc_multiddl_txn_finalize(void *p)
     osql_clear_sc_running(iq);
 
     osql_postcommit_handle(iq);
-    bdb_thread_event(thedb->bdb_env, BDBTHR_EVENT_DONE);
 
     /* the callback above freed every schema change and cleared sc_pending,
-     * so nothing refers to this fake ireq anymore
-     */
+     * so nothing refers to this fake ireq anymore.  The caller (either
+     * resume_sc_multiddl_txn_finalize_thd or resume_sc_tpt_finalize_thd) does
+     * its own backend_thread_event(COMDB2_THR_EVENT_DONE) around this call,
+     * so it is not repeated here. */
     free(iq);
-
-    return NULL;
+    return 0;
 
 abort_sc:
     logmsg(LOGMSG_ERROR, "%s: aborting schema change\n", __func__);
@@ -1635,12 +1839,103 @@ abort_sc:
     }
 
     osql_postabort_handle(iq);
-    bdb_thread_event(thedb->bdb_env, BDBTHR_EVENT_DONE);
-
-    /* same as the commit path: the abort callback freed the schema changes,
-     * this fake ireq is ours to release
-     */
     free(iq);
+    return rc;
+}
+
+/* Finalize thread for the non-multitable_ddl timepart ALTER TABLE resume path.
+ * SCs were started by start_schema_change() in verify_sc_resumed_for_all_shards(),
+ * not by bplog_schemachange_run(), so no scs_status entries exist.
+ * Go directly to _resume_sc_multiddl_txn_finalize which uses nothrevent to sync. */
+void *resume_sc_tpt_finalize_thd(void *arg)
+{
+    struct ireq *iq = (struct ireq *)arg;
+
+    comdb2_name_thread(__func__);
+    backend_thread_event(thedb, COMDB2_THR_EVENT_START);
+
+    int rc = _resume_sc_multiddl_txn_finalize(iq, 0);
+    if (rc) {
+        logmsg(LOGMSG_ERROR, "%s failed to finalize rc %d\n", __func__, rc);
+    }
+
+    backend_thread_event(thedb, COMDB2_THR_EVENT_DONE);
+    return NULL;
+}
+
+void *resume_sc_multiddl_txn_finalize_thd(void *arg)
+{
+    struct ireq *iq = (struct ireq *)arg;
+    struct errstat xerr = {0};
+    int downgraded = 0;
+
+    if (iq->scs_status.count == 0) {
+        if (iq->errstat.errval == 0) {
+            logmsg(LOGMSG_ERROR, "%s NULL sc status list?\n", __func__);
+        } else {
+            /* failed to dispatch any sc object */
+            logmsg(LOGMSG_ERROR, "Resuming sc failed with rc %d str \"%s\"\n", iq->errstat.errval, iq->errstat.errstr);
+        }
+        free(iq);
+        return NULL;
+    }
+
+    comdb2_name_thread(__func__);
+    backend_thread_event(thedb, COMDB2_THR_EVENT_START);
+
+    /* we have submitted some schema changes;
+     * wait for the async threads to finish here
+     * NOTE: because the resume delegates most processing for a partition merge
+     * to a thread that runs before iq->sc_pending even gets a change to be populated,
+     * we first need to make sure we have that ran first and have the sc_pending updated
+     * before trying to again wait for the actual completion in _resume_sc_multiddl_txn_finalize
+     *
+     * TODO: could signal them to stop early if iq->errstat.errval is set
+     */
+    struct schema_change_status *status, *tmp;
+    LISTC_FOR_EACH_SAFE(&iq->scs_status, status, tmp, lnk)
+    {
+        /* wait for this sc to finish */
+        Pthread_mutex_lock(&status->mtx);
+        while (!status->async_done) {
+            Pthread_cond_wait(&status->cond, &status->mtx);
+        }
+        Pthread_mutex_unlock(&status->mtx);
+        if (!xerr.errval) {
+            /* retrieve the first error */
+            xerr = status->xerr;
+        }
+        if (status->xerr.errval == SC_MASTER_DOWNGRADE)
+            downgraded = 1;
+        _destroy_sc_status(iq, status);
+    }
+
+    if (xerr.errval) {
+        logmsg(LOGMSG_ERROR, "%s failed to resume schema change, error %d %s\n", __func__, xerr.errval, xerr.errstr);
+        /* Record the failure and still run the finalize routine: it checks
+         * iq->errstat.errval and takes its abort_sc path, which is what backs
+         * out the schema changes, clears sc_running and calls
+         * osql_postabort_handle().  Returning early here instead would leak the
+         * still-running state - the tables stay marked "schema change running"
+         * forever and any merge thread already dispatched keeps going orphaned.
+         * Keep any earlier error (bplog_schemachange_run may have set one).
+         */
+        if (!iq->errstat.errval)
+            iq->errstat = xerr;
+    }
+
+    /* at this point, the schema changes have ran and are linked in sc_pending;
+     * run the regular finalize routine; this waits for schema changes to finish
+     */
+    int rc = _resume_sc_multiddl_txn_finalize(iq, downgraded);
+    if (rc) {
+        logmsg(LOGMSG_ERROR, "%s failed to finalize rc %d\n", __func__, rc);
+    }
+
+    /* _resume_sc_multiddl_txn_finalize() frees iq on every return path (both
+     * its commit and abort_sc labels), so iq must not be dereferenced or
+     * freed again here. */
+    backend_thread_event(thedb, COMDB2_THR_EVENT_DONE);
 
     return NULL;
 }
@@ -1652,7 +1947,7 @@ abort_sc:
 int resume_sc_multiddl_txn(sc_list_t *scl)
 {
     LISTC_T(struct schema_change_type) scs;
-    struct schema_change_type *sc;
+    struct schema_change_type *sc, *tmp;
     int i, size;
     uuidstr_t us;
     int rc;
@@ -1670,13 +1965,14 @@ int resume_sc_multiddl_txn(sc_list_t *scl)
 
         sc = new_schemachange_type();
         if (!sc) {
-            logmsg(LOGMSG_ERROR, "%s oom\n", __func__);
-            return -1;
+            logmsg(LOGMSG_ERROR, "%s oom %d\n", __func__, __LINE__);
+            goto early_error;
         }
+        listc_abl(&scs, sc);
         if (!buf_get_schemachange(sc, p_buf, p_buf_end)) {
             logmsg(LOGMSG_ERROR, "%s uuid %s failed to retrieve sc\n",
                    __func__, us);
-            return -1;
+            goto early_error;
         }
         /* only schema changes going through do_ddl() persist state to pick up
          * (sc seed, in-schema-change record); the rest (sp, trigger, lua func)
@@ -1684,26 +1980,37 @@ int resume_sc_multiddl_txn(sc_list_t *scl)
          */
         if (sc_kind_runs_do_ddl(sc->kind))
             sc->resume = resume;
-
-        listc_abl(&scs, sc);
     }
 
-    /* this is freed in the wait thread */
+    /* this is freed in the finalizing thread resume_sc_multiddl_txn_finalize_thd */
     struct ireq *iq = calloc(1, sizeof(struct ireq));
+    if (!iq) {
+        logmsg(LOGMSG_ERROR, "%s oom %d\n", __func__, __LINE__);
+        goto early_error;
+    }
     init_fake_ireq(thedb, iq);
 
-    /* this starts schema changeas;
-     * the alters have to register themselves inline,
-     * but the rest of the execution is done in parallel
-     * waiting is done by a separate thread that will finalize
-     * the schema change
-     * NOTE: schema changes will be queued in iq->sc_pending
+    /* this starts schema changes;
+     * - the async phase is done here, though alter and merge operations
+     *   are executed in a parallel thread, spawn after we set sc_genids
+     *   for source database
+     * - yet another thread will finalize all sc-s in one transaction after
+     *   waiting for them to finish (by means of scs_status)
      *
      */
     rc = bplog_schemachange_run(iq, scl->uuid, &scs);
-    if (rc && !iq->sc_pending) {
+    /* iq->sc_pending alone is not a reliable "nothing started" test: a resumed
+     * partition merge returns after dispatching a thread that links into
+     * sc_pending later, and still uses iq until it signals its status
+     */
+    if (rc && _sc_statuses_done(iq) && !iq->sc_pending) {
         /* nothing got started, there is nothing to unwind */
         logmsg(LOGMSG_ERROR, "%s uuid %s failed to start, rc %d\n", __func__, us, rc);
+        struct schema_change_status *status, *tmp;
+        LISTC_FOR_EACH_SAFE(&iq->scs_status, status, tmp, lnk)
+        {
+            _destroy_sc_status(iq, status);
+        }
         /* SCDONE marks a failure that is not resumable (anything but a master
          * downgrade); remove the sc list, otherwise every new master would
          * try, and fail, to resume it again
@@ -1717,13 +2024,33 @@ int resume_sc_multiddl_txn(sc_list_t *scl)
         free(iq);
         return -1;
     }
+    if (rc) {
+        logmsg(LOGMSG_ERROR, "%s uuid %s failed to run sc\n", __func__, us);
+        /* make sure we have an error code */
+        if (iq->errstat.errval == 0) {
+            errstat_set_rcstrf(&iq->errstat, rc = ERR_SC, "generic schema change error");
+        }
+        /* bplog_schemachange_run freed any sc that was not submitted successfully
+         * for the rest, we still need run finalize thread to sync with the async
+         * threads and backout any async phase artifacts before freeing the sc objects as well
+         * FALL-THROUGH HERE
+         */
+    }
     /* if some of them did start, the finalize thread has to run: it checks
      * sc_rc for each schema change and backs the whole set out.  Return 0 so
      * that the remaining sc lists still get resumed.
      */
 
     pthread_t tid;
-    Pthread_create(&tid, &gbl_pthread_attr_detached,
-                        resume_sc_multiddl_txn_finalize, iq);
-    return 0;
+    Pthread_create(&tid, &gbl_pthread_attr_detached, resume_sc_multiddl_txn_finalize_thd, iq);
+    return rc;
+
+early_error:
+    /* free sc objects there if we fail early */
+    LISTC_FOR_EACH_SAFE(&scs, sc, tmp, scs_lnk)
+    {
+        listc_rfl(&scs, sc);
+        free_schema_change_type(sc);
+    }
+    return ERR_SC;
 }
