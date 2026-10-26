@@ -52,7 +52,6 @@
 #include <compat.h>
 #include <unistd.h>
 #include "osqlsqlnet.h"
-#include "osqlsqlsocket.h"
 #include "sc_global.h"
 #include "logical_cron.h"
 #include "sc_logic.h"
@@ -416,8 +415,6 @@ typedef struct osql_rpl {
     unsigned long long sid; /* concurrent access */
 } osql_rpl_t;
 
-enum { OSQLCOMM_RPL_TYPE_LEN = 4 + 4 + 8 };
-
 BB_COMPILE_TIME_ASSERT(osqlcomm_rpl_type_len,
                        sizeof(osql_rpl_t) == OSQLCOMM_RPL_TYPE_LEN);
 
@@ -463,8 +460,6 @@ typedef struct osql_rpl_uuid {
     int padding;
     uuid_t uuid;
 } osql_uuid_rpl_t;
-
-enum { OSQLCOMM_UUID_RPL_TYPE_LEN = 4 + 4 + 16 };
 
 BB_COMPILE_TIME_ASSERT(osqlcomm_rpl_uuid_type_len,
                        sizeof(osql_uuid_rpl_t) == OSQLCOMM_UUID_RPL_TYPE_LEN);
@@ -746,6 +741,9 @@ static const uint8_t *osqlcomm_bpfunc_type_get(osql_bpfunc_t **p_osql_bpfunc,
     int32_t data_len = 0;
 
     p_buf = buf_get(&data_len, sizeof(data_len), p_buf, p_buf_end);
+
+    if (data_len < 0 || data_len > (p_buf_end - p_buf))
+        return NULL;
 
     *p_osql_bpfunc = malloc(sizeof(osql_bpfunc_t) + data_len);
 
@@ -1047,67 +1045,101 @@ static uint8_t *serial_readset_put(const CurRangeArr *arr, int buf_size,
                 buf_put(&(cr->idxnum), sizeof(cr->idxnum), p_buf, p_buf_end);
             p_buf = buf_put(&(cr->lflag), sizeof(cr->lflag), p_buf, p_buf_end);
             if (!cr->lflag) {
-                p_buf = buf_put(&(cr->lkeylen), sizeof(cr->lkeylen), p_buf,
-                                p_buf_end);
-                p_buf = buf_put(cr->lkey, cr->lkeylen, p_buf, p_buf_end);
+                int keylen = cr->lkey ? cr->lkeylen : 0;
+                p_buf = buf_put(&keylen, sizeof(keylen), p_buf, p_buf_end);
+                if (keylen)
+                    p_buf = buf_put(cr->lkey, keylen, p_buf, p_buf_end);
             }
 
             p_buf = buf_put(&(cr->rflag), sizeof(cr->rflag), p_buf, p_buf_end);
             if (!cr->rflag) {
-                p_buf = buf_put(&(cr->rkeylen), sizeof(cr->rkeylen), p_buf,
-                                p_buf_end);
-                p_buf = buf_put(cr->rkey, cr->rkeylen, p_buf, p_buf_end);
+                int keylen = cr->rkey ? cr->rkeylen : 0;
+                p_buf = buf_put(&keylen, sizeof(keylen), p_buf, p_buf_end);
+                if (keylen)
+                    p_buf = buf_put(cr->rkey, keylen, p_buf, p_buf_end);
             }
         }
     }
     return p_buf;
 }
 
+/* Read one {keylen, key} pair as written by serial_readset_put().  The key is
+ * allocated even when empty: currangearr_merge_neighbor() asserts that a range
+ * with a clear flag has a key. */
+static const uint8_t *serial_readset_key_get(void **key, int *keylen,
+                                             const uint8_t *p_buf,
+                                             const uint8_t *p_buf_end)
+{
+    p_buf = buf_get(keylen, sizeof(*keylen), p_buf, p_buf_end);
+    if (!p_buf || *keylen < 0 || *keylen > (p_buf_end - p_buf))
+        return NULL;
+    if ((*key = malloc(*keylen ? *keylen : 1)) == NULL)
+        return NULL;
+    return buf_get(*key, *keylen, p_buf, p_buf_end);
+}
+
 static const uint8_t *serial_readset_get(CurRangeArr *arr, int buf_size,
                                          int arr_size, const uint8_t *p_buf,
                                          const uint8_t *p_buf_end)
 {
-    int i;
-    int tmp = 0;
-    CurRange *cr;
+    CurRange *cr = NULL;
+
     if (p_buf_end < p_buf || buf_size > (p_buf_end - p_buf))
         return NULL;
-    for (i = 0; i < arr_size; i++) {
+
+    for (int i = 0; i < arr_size; i++) {
+        int tmp;
+
         cr = currange_new();
 
+        /* buf_get() returns NULL if handed a NULL buffer, so a failed get
+         * short-circuits the ones after it; only check before acting on a
+         * value we just decoded. */
         p_buf = buf_get(&tmp, sizeof(tmp), p_buf, p_buf_end);
-        cr->tbname = malloc(sizeof(char) * tmp);
+        if (!p_buf || tmp < 1 || tmp > (p_buf_end - p_buf))
+            goto err;
+
+        if ((cr->tbname = malloc(tmp)) == NULL)
+            goto err;
+
         p_buf = buf_get(cr->tbname, tmp, p_buf, p_buf_end);
+        p_buf = buf_get(&(cr->islocked), sizeof(cr->islocked), p_buf, p_buf_end);
+        if (!p_buf || cr->tbname[tmp - 1] != '\0')
+            goto err;
 
-        p_buf =
-            buf_get(&(cr->islocked), sizeof(cr->islocked), p_buf, p_buf_end);
-
-        if (!cr->islocked) {
-            p_buf =
-                buf_get(&(cr->idxnum), sizeof(cr->idxnum), p_buf, p_buf_end);
-            p_buf = buf_get(&(cr->lflag), sizeof(cr->lflag), p_buf, p_buf_end);
-            if (!cr->lflag) {
-                p_buf = buf_get(&(cr->lkeylen), sizeof(cr->lkeylen), p_buf,
-                                p_buf_end);
-                cr->lkey = malloc(cr->lkeylen);
-                p_buf = buf_get(cr->lkey, cr->lkeylen, p_buf, p_buf_end);
-            }
-
-            p_buf = buf_get(&(cr->rflag), sizeof(cr->rflag), p_buf, p_buf_end);
-            if (!cr->rflag) {
-                p_buf = buf_get(&(cr->rkeylen), sizeof(cr->rkeylen), p_buf,
-                                p_buf_end);
-                cr->rkey = malloc(cr->rkeylen);
-                p_buf = buf_get(cr->rkey, cr->rkeylen, p_buf, p_buf_end);
-            }
-        } else {
+        if (cr->islocked) {
             cr->lflag = 1;
             cr->rflag = 1;
+            currangearr_append(arr, cr);
+            continue;
         }
+
+        p_buf = buf_get(&(cr->idxnum), sizeof(cr->idxnum), p_buf, p_buf_end);
+        p_buf = buf_get(&(cr->lflag), sizeof(cr->lflag), p_buf, p_buf_end);
+        if (!p_buf)
+            goto err;
+
+        if (!cr->lflag &&
+            !(p_buf = serial_readset_key_get(&cr->lkey, &cr->lkeylen, p_buf,
+                                             p_buf_end)))
+            goto err;
+
+        p_buf = buf_get(&(cr->rflag), sizeof(cr->rflag), p_buf, p_buf_end);
+        if (!p_buf)
+            goto err;
+
+        if (!cr->rflag &&
+            !(p_buf = serial_readset_key_get(&cr->rkey, &cr->rkeylen, p_buf,
+                                             p_buf_end)))
+            goto err;
 
         currangearr_append(arr, cr);
     }
     return p_buf;
+
+err:
+    currange_free(cr);
+    return NULL;
 }
 
 enum { OSQLCOMM_QUERY_EFFECTS_LEN = sizeof(struct query_effects) };
@@ -3411,7 +3443,7 @@ static void net_stopthread_rtn(void *arg);
 
 static void signal_rtoff(void);
 
-static int check_master(const osql_target_t *target);
+static int check_master(const char *host);
 static int sorese_rcvreq(char *fromhost, void *dtap, int dtalen, int type,
                          int nettype);
 static int netrpl2req(int netrpltype);
@@ -3642,11 +3674,24 @@ static void net_block_req(void *hndl, void *uptr, char *fromhost,
                           struct interned_string *frominterned, int usertype,
                           void *dtap, int dtalen, uint8_t is_tcp)
 {
+    const size_t header_len = offsetof(net_block_msg_t, data);
+
+    if (dtap == NULL || dtalen < 0 || (size_t)dtalen < header_len) {
+        logmsg(LOGMSG_ERROR, "%s: invalid block request message length %d\n", __func__, dtalen);
+        return;
+    }
 
     net_block_msg_t *net_msg = dtap;
-    handle_buf_block_offload(thedb, (uint8_t *)net_msg->data,
-                             (uint8_t *)net_msg->data + net_msg->datalen, 0,
-                             fromhost, net_msg->rqid);
+    int datalen = net_msg->datalen;
+    size_t available = (size_t)dtalen - header_len;
+
+    if (datalen < 0 || (size_t)datalen > available || (size_t)datalen > MAX_BUFFER_SIZE) {
+        logmsg(LOGMSG_ERROR, "%s: invalid block request payload length %d\n", __func__, datalen);
+        return;
+    }
+
+    handle_buf_block_offload(thedb, (uint8_t *)net_msg->data, (uint8_t *)net_msg->data + datalen, 0, fromhost,
+                             net_msg->rqid);
 }
 
 int offload_comm_send_blockreply(char *host, unsigned long long rqid, void *buf,
@@ -3776,6 +3821,9 @@ int osql_comm_is_done(osql_sess_t *sess, int type, char *rpl, int rpllen,
     case OSQL_DELIDX:
     case OSQL_QBLOB:
     case OSQL_STARTGEN:
+    /* Diagnostic only: must not mark the session delayed, or every insert
+     * loses the no-constraints fast path in osql_process_packet. */
+    case OSQL_FINGERPRINT:
         break;
     case OSQL_DONE_SNAP:
         osql_extract_snap_info(sess, rpl, rpllen);
@@ -3899,14 +3947,14 @@ int is_tablename_queue(const char *name)
     return strncmp(name, Q_TAG, 3) == 0;
 }
 
-int osql_send_prepare(osql_target_t *target, unsigned long long rqid, uuid_t uuid, const char *dist_txnid,
+int osql_send_prepare(const char *host, unsigned long long rqid, uuid_t uuid, const char *dist_txnid,
                       const char *coordinator_dbname, const char *coordinator_tier, int64_t timestamp, int type)
 {
 
     int rc, msglen;
     uint8_t *buf, *p_buf, *p_buf_end;
 
-    if (check_master(target))
+    if (check_master(host))
         return OSQL_SEND_ERROR_WRONGMASTER;
 
     msglen = strlen(dist_txnid) + strlen(coordinator_dbname) + strlen(coordinator_tier) + 3;
@@ -3942,21 +3990,21 @@ int osql_send_prepare(osql_target_t *target, unsigned long long rqid, uuid_t uui
                dist_txnid, coordinator_dbname, coordinator_tier, timestamp);
     }
 
-    rc = target->send(target, type, buf, msglen, 0, NULL, 0);
+    rc = offload_net_send(host, type, buf, msglen, 0, NULL, 0);
 
     if (rc)
-        logmsg(LOGMSG_ERROR, "%s target->send returns rc=%d\n", __func__, rc);
+        logmsg(LOGMSG_ERROR, "%s offload_net_send returns rc=%d\n", __func__, rc);
 
     return rc;
 }
 
-int osql_send_dist_txnid(osql_target_t *target, unsigned long long rqid, uuid_t uuid, const char *dist_txnid,
+int osql_send_dist_txnid(const char *host, unsigned long long rqid, uuid_t uuid, const char *dist_txnid,
                          int64_t timestamp, int type)
 {
     int rc, msglen;
     uint8_t *buf, *p_buf, *p_buf_end;
 
-    if (check_master(target))
+    if (check_master(host))
         return OSQL_SEND_ERROR_WRONGMASTER;
 
     msglen = strlen(dist_txnid) + 1;
@@ -3989,21 +4037,21 @@ int osql_send_dist_txnid(osql_target_t *target, unsigned long long rqid, uuid_t 
         logmsg(LOGMSG_DEBUG, "[%llu %s] send OSQL_DIST_TXNID %s\n", rqid, comdb2uuidstr(uuid, us), dist_txnid);
     }
 
-    rc = target->send(target, type, buf, msglen, 0, NULL, 0);
+    rc = offload_net_send(host, type, buf, msglen, 0, NULL, 0);
 
     if (rc)
-        logmsg(LOGMSG_ERROR, "%s target->send returns rc=%d\n", __func__, rc);
+        logmsg(LOGMSG_ERROR, "%s offload_net_send returns rc=%d\n", __func__, rc);
 
     return rc;
 }
 
-int osql_send_participant(osql_target_t *target, unsigned long long rqid, uuid_t uuid, const char *participant_dbname,
+int osql_send_participant(const char *host, unsigned long long rqid, uuid_t uuid, const char *participant_dbname,
                           const char *participant_tier, int type)
 {
     int rc, msglen;
     uint8_t *buf, *p_buf, *p_buf_end;
 
-    if (check_master(target))
+    if (check_master(host))
         return OSQL_SEND_ERROR_WRONGMASTER;
 
     msglen = strlen(participant_dbname) + strlen(participant_tier) + 2;
@@ -4040,22 +4088,22 @@ int osql_send_participant(osql_target_t *target, unsigned long long rqid, uuid_t
                participant_dbname, participant_tier);
     }
 
-    rc = target->send(target, type, buf, msglen, 0, NULL, 0);
+    rc = offload_net_send(host, type, buf, msglen, 0, NULL, 0);
 
     if (rc)
-        logmsg(LOGMSG_ERROR, "%s target->send returns rc=%d\n", __func__, rc);
+        logmsg(LOGMSG_ERROR, "%s offload_net_send returns rc=%d\n", __func__, rc);
 
     return rc;
 }
 
-int osql_send_startgen(osql_target_t *target, unsigned long long rqid, uuid_t uuid, uint32_t start_gen, int type)
+int osql_send_startgen(const char *host, unsigned long long rqid, uuid_t uuid, uint32_t start_gen, int type)
 {
     uint8_t buf[(int)OSQLCOMM_STARTGEN_UUID_RPL_LEN > (int)OSQLCOMM_STARTGEN_RPL_LEN ? OSQLCOMM_STARTGEN_UUID_RPL_LEN
                                                                                      : OSQLCOMM_STARTGEN_RPL_LEN];
     int msglen;
     int rc;
 
-    if (check_master(target))
+    if (check_master(host))
         return OSQL_SEND_ERROR_WRONGMASTER;
 
     if (rqid == OSQL_RQID_USE_UUID) {
@@ -4098,10 +4146,10 @@ int osql_send_startgen(osql_target_t *target, unsigned long long rqid, uuid_t uu
                comdb2uuidstr(uuid, us), start_gen);
     }
 
-    rc = target->send(target, type, &buf, msglen, 0, NULL, 0);
+    rc = offload_net_send(host, type, &buf, msglen, 0, NULL, 0);
 
     if (rc)
-        logmsg(LOGMSG_ERROR, "%s target->send returns rc=%d\n", __func__, rc);
+        logmsg(LOGMSG_ERROR, "%s offload_net_send returns rc=%d\n", __func__, rc);
 
     return rc;
 }
@@ -4111,7 +4159,7 @@ int osql_send_startgen(osql_target_t *target, unsigned long long rqid, uuid_t uu
  * It handles remote/local connectivity
  *
  */
-int osql_send_usedb(osql_target_t *target, unsigned long long rqid, uuid_t uuid,
+int osql_send_usedb(const char *host, unsigned long long rqid, uuid_t uuid,
                     char *tablename, int type, unsigned long long tableversion)
 {
     unsigned short tablenamelen = strlen(tablename) + 1; /*including trailing 0*/
@@ -4124,7 +4172,7 @@ int osql_send_usedb(osql_target_t *target, unsigned long long rqid, uuid_t uuid,
                     ? OSQLCOMM_USEDB_RPL_UUID_TYPE_LEN
                     : OSQLCOMM_USEDB_RPL_TYPE_LEN];
 
-    if (check_master(target))
+    if (check_master(host))
         return OSQL_SEND_ERROR_WRONGMASTER;
 
     if (rqid == OSQL_RQID_USE_UUID) {
@@ -4182,12 +4230,12 @@ int osql_send_usedb(osql_target_t *target, unsigned long long rqid, uuid_t uuid,
     }
 
     /* tablename field is not null-terminated -- send rest of tablename */
-    rc = target->send(target, type, &buf, msglen, 0,
-                      (tablenamelen > sent) ? tablename + sent : NULL,
-                      (tablenamelen > sent) ? tablenamelen - sent : 0);
+    rc = offload_net_send(host, type, &buf, msglen, 0,
+                          (tablenamelen > sent) ? tablename + sent : NULL,
+                          (tablenamelen > sent) ? tablenamelen - sent : 0);
 
     if (rc)
-        logmsg(LOGMSG_ERROR, "%s target->send returns rc=%d\n", __func__, rc);
+        logmsg(LOGMSG_ERROR, "%s offload_net_send returns rc=%d\n", __func__, rc);
 
     int d_ms = BDB_ATTR_GET(thedb->bdb_attr, DELAY_AFTER_SAVEOP_USEDB);
     if (d_ms) {
@@ -4203,7 +4251,7 @@ int osql_send_usedb(osql_target_t *target, unsigned long long rqid, uuid_t uuid,
  * Send OSQL_FINGERPRINT op: tells the master which statement the following
  * write ops belong to. Fixed 16-byte payload, so no trailing send.
  */
-int osql_send_fingerprint(osql_target_t *target, unsigned long long rqid, uuid_t uuid, const unsigned char *fingerprint,
+int osql_send_fingerprint(const char *host, unsigned long long rqid, uuid_t uuid, const unsigned char *fingerprint,
                           int type)
 {
     int msglen;
@@ -4213,7 +4261,7 @@ int osql_send_fingerprint(osql_target_t *target, unsigned long long rqid, uuid_t
                     ? OSQLCOMM_FINGERPRINT_RPL_UUID_TYPE_LEN
                     : OSQLCOMM_FINGERPRINT_RPL_TYPE_LEN];
 
-    if (check_master(target))
+    if (check_master(host))
         return OSQL_SEND_ERROR_WRONGMASTER;
 
     if (rqid == OSQL_RQID_USE_UUID) {
@@ -4249,10 +4297,10 @@ int osql_send_fingerprint(osql_target_t *target, unsigned long long rqid, uuid_t
         }
     }
 
-    rc = target->send(target, type, &buf, msglen, 0, NULL, 0);
+    rc = offload_net_send(host, type, &buf, msglen, 0, NULL, 0);
 
     if (rc)
-        logmsg(LOGMSG_ERROR, "%s target->send returns rc=%d\n", __func__, rc);
+        logmsg(LOGMSG_ERROR, "%s offload_net_send returns rc=%d\n", __func__, rc);
 
     return rc;
 }
@@ -4262,7 +4310,7 @@ int osql_send_fingerprint(osql_target_t *target, unsigned long long rqid, uuid_t
  * It handles remote/local connectivity
  *
  */
-int osql_send_updcols(osql_target_t *target, unsigned long long rqid,
+int osql_send_updcols(const char *host, unsigned long long rqid,
                       uuid_t uuid, unsigned long long seq, int type,
                       int *colList, int ncols)
 {
@@ -4275,7 +4323,7 @@ int osql_send_updcols(osql_target_t *target, unsigned long long rqid,
     uint8_t *p_buf;
     uint8_t *p_buf_end;
 
-    if (check_master(target))
+    if (check_master(host))
         return OSQL_SEND_ERROR_WRONGMASTER;
 
     if (ncols <= 0)
@@ -4337,7 +4385,7 @@ int osql_send_updcols(osql_target_t *target, unsigned long long rqid,
         logmsg(LOGMSG_DEBUG, "[%llu] send OSQL_UPDCOLS %d\n", rqid, ncols);
     }
 
-    rc = target->send(target, type, buf, totlen, 0, NULL, 0);
+    rc = offload_net_send(host, type, buf, totlen, 0, NULL, 0);
 
     if (didmalloc)
         free(buf);
@@ -4350,7 +4398,7 @@ int osql_send_updcols(osql_target_t *target, unsigned long long rqid,
  * It handles remote/local connectivity
  *
  */
-int osql_send_index(osql_target_t *target, unsigned long long rqid, uuid_t uuid,
+int osql_send_index(const char *host, unsigned long long rqid, uuid_t uuid,
                     unsigned long long genid, int isDelete, int ixnum,
                     char *pData, int nData, int type)
 {
@@ -4362,7 +4410,7 @@ int osql_send_index(osql_target_t *target, unsigned long long rqid, uuid_t uuid,
     uint8_t *p_buf = buf;
     uint8_t *p_buf_end = NULL;
 
-    if (check_master(target))
+    if (check_master(host))
         return OSQL_SEND_ERROR_WRONGMASTER;
 
     if (rqid == OSQL_RQID_USE_UUID) {
@@ -4414,8 +4462,8 @@ int osql_send_index(osql_target_t *target, unsigned long long rqid, uuid_t uuid,
                isDelete ? "OSQL_DELIDX" : "OSQL_INSIDX", lclgenid, lclgenid);
     }
 
-    return target->send(target, type, buf, msglen, 0,
-                        (nData > 0) ? pData : NULL, (nData > 0) ? nData : 0);
+    return offload_net_send(host, type, buf, msglen, 0,
+                            (nData > 0) ? pData : NULL, (nData > 0) ? nData : 0);
 }
 
 /**
@@ -4423,7 +4471,7 @@ int osql_send_index(osql_target_t *target, unsigned long long rqid, uuid_t uuid,
  * It handles remote/local connectivity
  *
  */
-int osql_send_qblob(osql_target_t *target, unsigned long long rqid, uuid_t uuid,
+int osql_send_qblob(const char *host, unsigned long long rqid, uuid_t uuid,
                     int blobid, unsigned long long seq, int type, char *data,
                     int datalen)
 {
@@ -4437,7 +4485,7 @@ int osql_send_qblob(osql_target_t *target, unsigned long long rqid, uuid_t uuid,
     int msgsz = 0;
     osql_qblob_rpl_t rpl = {{0}};
 
-    if (check_master(target))
+    if (check_master(host))
         return OSQL_SEND_ERROR_WRONGMASTER;
 
     if (rqid == OSQL_RQID_USE_UUID) {
@@ -4518,9 +4566,9 @@ int osql_send_qblob(osql_target_t *target, unsigned long long rqid, uuid_t uuid,
     }
 #endif
 
-    return target->send(target, type, buf, msgsz, 0,
-                        (datalen > sent) ? data + sent : NULL,
-                        (datalen > sent) ? datalen - sent : 0);
+    return offload_net_send(host, type, buf, msgsz, 0,
+                            (datalen > sent) ? data + sent : NULL,
+                            (datalen > sent) ? datalen - sent : 0);
 }
 
 /**
@@ -4528,7 +4576,7 @@ int osql_send_qblob(osql_target_t *target, unsigned long long rqid, uuid_t uuid,
  * It handles remote/local connectivity
  *
  */
-int osql_send_updrec(osql_target_t *target, unsigned long long rqid,
+int osql_send_updrec(const char *host, unsigned long long rqid,
                      uuid_t uuid, unsigned long long genid,
                      unsigned long long ins_keys, unsigned long long del_keys,
                      char *pData, int nData, int type)
@@ -4547,7 +4595,7 @@ int osql_send_updrec(osql_target_t *target, unsigned long long rqid,
     if (gbl_partial_indexes && ins_keys != -1ULL && del_keys != -1ULL)
         send_dk = 1;
 
-    if (check_master(target))
+    if (check_master(host))
         return OSQL_SEND_ERROR_WRONGMASTER;
 
     if (rqid == OSQL_RQID_USE_UUID) {
@@ -4620,9 +4668,9 @@ int osql_send_updrec(osql_target_t *target, unsigned long long rqid,
                lclgenid, lclgenid);
     }
 
-    return target->send(target, type, &buf, msgsz, 0,
-                        (nData > sent) ? pData + sent : NULL,
-                        (nData > sent) ? nData - sent : 0);
+    return offload_net_send(host, type, &buf, msgsz, 0,
+                            (nData > sent) ? pData + sent : NULL,
+                            (nData > sent) ? nData - sent : 0);
 }
 
 void osql_decom_node(char *decom_node)
@@ -4649,7 +4697,7 @@ void osql_decom_node(char *decom_node)
 }
 
 /* Send dbglog op */
-int osql_send_dbglog(osql_target_t *target, unsigned long long rqid,
+int osql_send_dbglog(const char *host, unsigned long long rqid,
                      uuid_t uuid, unsigned long long dbglog_cookie, int queryid,
                      int type)
 {
@@ -4658,7 +4706,7 @@ int osql_send_dbglog(osql_target_t *target, unsigned long long rqid,
     uint8_t *p_buf = buf;
     uint8_t *p_buf_end = p_buf + OSQLCOMM_DBGLOG_TYPE_LEN;
 
-    if (check_master(target))
+    if (check_master(host))
         return OSQL_SEND_ERROR_WRONGMASTER;
 
     req.opcode = OSQL_DBGLOG;
@@ -4672,7 +4720,7 @@ int osql_send_dbglog(osql_target_t *target, unsigned long long rqid,
         return -1;
     }
 
-    return target->send(target, type, &buf, sizeof(osql_dbglog_t), 0, NULL, 0);
+    return offload_net_send(host, type, &buf, sizeof(osql_dbglog_t), 0, NULL, 0);
 }
 
 /**
@@ -4682,8 +4730,8 @@ int osql_send_dbglog(osql_target_t *target, unsigned long long rqid,
  */
 int osql_send_updstat(osqlstate_t *osql)
 {
-    osql_target_t *target = &osql->target;
-    if (check_master(target)) return OSQL_SEND_ERROR_WRONGMASTER;
+    const char *host = osql->target_host;
+    if (check_master(host)) return OSQL_SEND_ERROR_WRONGMASTER;
 
     uint8_t p_buf[OSQLCOMM_UPDSTAT_UUID_RPL_TYPE_LEN];
     uint8_t *p_buf_end = p_buf + sizeof(p_buf);
@@ -4698,7 +4746,7 @@ int osql_send_updstat(osqlstate_t *osql)
         return -1;
     }
     int type = osql_net_type_to_net_uuid_type(NET_OSQL_SOCK_RPL);
-    return target->send(target, type, p_buf, sizeof(updstat_rpl_uuid), 0, NULL, 0);
+    return offload_net_send(host, type, p_buf, sizeof(updstat_rpl_uuid), 0, NULL, 0);
 }
 
 /**
@@ -4706,7 +4754,7 @@ int osql_send_updstat(osqlstate_t *osql)
  * It handles remote/local connectivity
  *
  */
-int osql_send_insrec(osql_target_t *target, unsigned long long rqid,
+int osql_send_insrec(const char *host, unsigned long long rqid,
                      uuid_t uuid, unsigned long long genid,
                      unsigned long long dirty_keys, char *pData, int nData,
                      int type, int upsert_flags)
@@ -4724,7 +4772,7 @@ int osql_send_insrec(osql_target_t *target, unsigned long long rqid,
     if (gbl_partial_indexes && dirty_keys != -1ULL)
         send_dk = 1;
 
-    if (check_master(target))
+    if (check_master(host))
         return OSQL_SEND_ERROR_WRONGMASTER;
 
     if (rqid == OSQL_RQID_USE_UUID) {
@@ -4810,19 +4858,19 @@ int osql_send_insrec(osql_target_t *target, unsigned long long rqid,
                lclgenid, lclgenid);
     }
 
-    return target->send(target, type, buf, msglen, 0,
-                        (nData > sent) ? pData + sent : NULL,
-                        (nData > sent) ? nData - sent : 0);
+    return offload_net_send(host, type, buf, msglen, 0,
+                            (nData > sent) ? pData + sent : NULL,
+                            (nData > sent) ? nData - sent : 0);
 }
 
-int osql_send_dbq_consume(osql_target_t *target, unsigned long long rqid,
+int osql_send_dbq_consume(const char *host, unsigned long long rqid,
                           uuid_t uuid, genid_t genid, int type)
 {
     union {
         osql_dbq_consume_uuid_t uuid;
         osql_dbq_consume_t rqid;
     } rpl = {{{0}}};
-    if (check_master(target))
+    if (check_master(host))
         return OSQL_SEND_ERROR_WRONGMASTER;
     if (gbl_enable_osql_logging) {
         genid_t lclgenid = bdb_genid_to_host_order(genid);
@@ -4844,7 +4892,7 @@ int osql_send_dbq_consume(osql_target_t *target, unsigned long long rqid,
         rpl.rqid.genid = genid;
         sz = sizeof(rpl.rqid);
     }
-    return target->send(target, type, &rpl, sz, 0, NULL, 0);
+    return offload_net_send(host, type, &rpl, sz, 0, NULL, 0);
 }
 
 
@@ -4853,7 +4901,7 @@ int osql_send_dbq_consume(osql_target_t *target, unsigned long long rqid,
  * It handles remote/local connectivity
  *
  */
-int osql_send_delrec(osql_target_t *target, unsigned long long rqid,
+int osql_send_delrec(const char *host, unsigned long long rqid,
                      uuid_t uuid, unsigned long long genid,
                      unsigned long long dirty_keys, int type)
 {
@@ -4869,7 +4917,7 @@ int osql_send_delrec(osql_target_t *target, unsigned long long rqid,
     if (gbl_partial_indexes && dirty_keys != -1ULL)
         send_dk = 1;
 
-    if (check_master(target))
+    if (check_master(host))
         return OSQL_SEND_ERROR_WRONGMASTER;
     if (rqid == OSQL_RQID_USE_UUID) {
         osql_del_uuid_rpl_t del_uuid_rpl = {{0}};
@@ -4926,14 +4974,14 @@ int osql_send_delrec(osql_target_t *target, unsigned long long rqid,
                lclgenid, lclgenid);
     }
 
-    return target->send(target, type, &buf, msgsz, 0, NULL, 0);
+    return offload_net_send(host, type, &buf, msgsz, 0, NULL, 0);
 }
 
 /**
  * Send SERIAL READ SET
  *
  */
-int osql_send_serial(osql_target_t *target, unsigned long long rqid,
+int osql_send_serial(const char *host, unsigned long long rqid,
                      uuid_t uuid, CurRangeArr *arr, unsigned int file,
                      unsigned int offset, int type)
 {
@@ -4946,7 +4994,7 @@ int osql_send_serial(osql_target_t *target, unsigned long long rqid,
     int cr_sz = 0;
     CurRange *cr;
 
-    if (check_master(target))
+    if (check_master(host))
         return OSQL_SEND_ERROR_WRONGMASTER;
 
     if (arr) {
@@ -4960,17 +5008,17 @@ int osql_send_serial(osql_target_t *target, unsigned long long rqid,
                 assert(!cr->lflag || !cr->rflag);
                 cr_sz += sizeof(cr->idxnum);
                 cr_sz += sizeof(cr->lflag);
-                if (!cr->lflag)
-                    if (cr->lkey) {
-                        cr_sz += sizeof(cr->lkeylen);
+                if (!cr->lflag) {
+                    cr_sz += sizeof(cr->lkeylen);
+                    if (cr->lkey)
                         cr_sz += cr->lkeylen;
-                    }
+                }
                 cr_sz += sizeof(cr->rflag);
-                if (!cr->rflag)
-                    if (cr->rkey) {
-                        cr_sz += sizeof(cr->rkeylen);
+                if (!cr->rflag) {
+                    cr_sz += sizeof(cr->rkeylen);
+                    if (cr->rkey)
                         cr_sz += cr->rkeylen;
-                    }
+                }
             }
         }
     }
@@ -5063,7 +5111,7 @@ int osql_send_serial(osql_target_t *target, unsigned long long rqid,
         }
     }
 
-    return target->send(target, type, buf, b_sz, 1, NULL, 0);
+    return offload_net_send(host, type, buf, b_sz, 1, NULL, 0);
 }
 
 int type_to_uuid_type(int type)
@@ -5082,7 +5130,7 @@ int type_to_uuid_type(int type)
  * It handles remote/local connectivity
  *
  */
-int osql_send_commit(osql_target_t *target, uuid_t uuid, int nops,
+int osql_send_commit(const char *host, uuid_t uuid, int nops,
                      struct errstat *xerr, int type,
                      struct client_query_stats *query_stats,
                      snap_uid_t *snap_info)
@@ -5104,7 +5152,7 @@ int osql_send_commit(osql_target_t *target, uuid_t uuid, int nops,
     type = osql_net_type_to_net_uuid_type(type);
 
     /* Always 'commit' to release starthrottle.  Failure if master has swung. */
-    if (check_master(target))
+    if (check_master(host))
         return OSQL_SEND_ERROR_WRONGMASTER;
 
     /* we're also sending stats - calculate the total buffer size */
@@ -5188,7 +5236,7 @@ int osql_send_commit(osql_target_t *target, uuid_t uuid, int nops,
                 return -1;
             }
         }
-        rc = target->send(target, type, buf, b_sz, 1, NULL, 0);
+        rc = offload_net_send(host, type, buf, b_sz, 1, NULL, 0);
 
     } else {
 
@@ -5210,7 +5258,7 @@ int osql_send_commit(osql_target_t *target, uuid_t uuid, int nops,
                 free(buf);
             return -1;
         }
-        rc = target->send(target, type, buf, sizeof(rpl_xerr), 1, NULL, 0);
+        rc = offload_net_send(host, type, buf, sizeof(rpl_xerr), 1, NULL, 0);
     }
     if (used_malloc)
         free(buf);
@@ -5368,7 +5416,7 @@ void osql_net_cmd(char *line, int lline, int st, int op1)
  * Sql is the first update part of this transaction
  *
  */
-int osql_comm_send_socksqlreq(osql_target_t *target, const char *sql, int sqlen,
+int osql_comm_send_socksqlreq(const char *host, const char *sql, int sqlen,
                               unsigned long long rqid, uuid_t uuid,
                               char *tzname, int type, int flags)
 {
@@ -5404,7 +5452,7 @@ int osql_comm_send_socksqlreq(osql_target_t *target, const char *sql, int sqlen,
         }
     }
 
-    rc = target->send(target, net_type, req, reqlen, 1, NULL, 0);
+    rc = offload_net_send(host, net_type, req, reqlen, 1, NULL, 0);
 
     if (rc)
         stats[type].snd_failed++;
@@ -5421,7 +5469,7 @@ static int signal_spew = 0;
  * client
  *
  */
-int osql_comm_signal_sqlthr_rc(osql_target_t *target, unsigned long long rqid,
+int osql_comm_signal_sqlthr_rc(const char *host, unsigned long long rqid,
                                uuid_t uuid, int nops, struct errstat *xerr,
                                snap_uid_t *snap, int rc)
 {
@@ -5443,9 +5491,9 @@ int osql_comm_signal_sqlthr_rc(osql_target_t *target, unsigned long long rqid,
         return 0;
 
     /* if error, lets send the error string */
-    if (target->host == gbl_myhostname) {
+    if (host == gbl_myhostname) {
         /* local */
-        return osql_chkboard_sqlsession_rc(rqid, uuid, nops, snap, xerr, (snap) ? &snap->effects : NULL, target->host);
+        return osql_chkboard_sqlsession_rc(rqid, uuid, nops, snap, xerr, (snap) ? &snap->effects : NULL, host);
     }
 
     /* remote */
@@ -5482,17 +5530,17 @@ int osql_comm_signal_sqlthr_rc(osql_target_t *target, unsigned long long rqid,
     if (signal_spew)
         logmsg(LOGMSG_DEBUG,
                "%s:%d master signaling %s uuid %s with rc=%d xerr=%d\n",
-               __func__, __LINE__, target->host, comdb2uuidstr(uuid, us), rc,
+               __func__, __LINE__, host, comdb2uuidstr(uuid, us), rc,
                xerr->errval);
 #if 0
   printf("Send %d rqid=%llu tmp=%llu\n",  NET_OSQL_SIGNAL, rqid, osql_log_time());
 #endif
     /* lazy again, works just because node!=0 */
-    int irc = target->send(target, type, buf, msglen, 1, NULL, 0);
+    int irc = offload_net_send(host, type, buf, msglen, 1, NULL, 0);
     if (irc) {
         irc = -1;
         logmsg(LOGMSG_ERROR, "%s: error sending done to %s!\n", __func__,
-               target->host);
+               host);
     }
     return irc;
 }
@@ -5902,16 +5950,14 @@ static int net_osql_rpl(void *hndl, void *uptr, char *fromnode, struct interned_
     return rc;
 }
 
-static int check_master(const osql_target_t *target)
+static int check_master(const char *host)
 {
-    if (target->type == OSQL_OVER_NET) {
-        char *master = thedb->master;
+    char *master = thedb->master;
 
-        if (target->host != master) {
-            logmsg(LOGMSG_INFO, "%s: master swinged from %s to %s!\n", __func__,
-                   target->host, master);
-            return -1;
-        }
+    if (host != master) {
+        logmsg(LOGMSG_INFO, "%s: master swinged from %s to %s!\n", __func__,
+               host, master);
+        return -1;
     }
 
     return 0;
@@ -6841,6 +6887,128 @@ static struct schema_change_type* _create_logical_cron_systable(const char *tbln
     return sc;
 }
 
+/**
+ * Change the retention of an existing truncate (TIME or MANUAL) partition.
+ * Reconfigures the ring in memory (see timepart_reconfigure_retention), then
+ * chains one schema change per shard that must be physically created
+ * (increase, SC_ADDTABLE, mirroring _process_single_table_sc_partitioning) or
+ * dropped (decrease, SC_DROPTABLE, mirroring the per-shard drop shape used by
+ * partition merge). The first chained schema change carries sc->newpartition
+ * and publish/unpublish, so the reconfigured view is swapped in and llmeta
+ * updated atomically with the whole chain, once all shards finalize.
+ */
+static int _process_partition_retention(struct ireq *iq)
+{
+    struct schema_change_type *sc = iq->sc;
+    struct errstat err = {0};
+    timepart_view_t *newview = NULL;
+    const char *partition_name = NULL;
+    char **names = NULL;
+    int nnames = 0;
+    int is_increase = 0;
+    int rc;
+    int i;
+
+    assert(sc->kind == SC_ALTERTABLE);
+
+    rc = timepart_reconfigure_retention(sc->tablename, sc->partition.u.tpt.retention,
+                                        sc->partition.u.tpt.period == VIEW_PARTITION_MANUAL, &newview, &partition_name,
+                                        &names, &nnames, &is_increase, &err);
+    if (rc) {
+        logmsg(LOGMSG_ERROR, "Failed to change retention for %s rc %d \"%s\"\n", sc->tablename, err.errval, err.errstr);
+        sc_errf(sc, "Failed to change retention for %s: %s", sc->tablename, err.errstr);
+        return ERR_SC;
+    }
+
+    sc->timepartition_name = partition_name;
+    sc->force_rebuild = 0; /* no data movement */
+    sc->nothrevent = 1;    /* serialize, mirrors create/rollout paths */
+
+    rc = SC_OK;
+    for (i = 0; i < nnames; i++) {
+        struct schema_change_type *cur;
+
+        if (i == 0) {
+            cur = sc;
+        } else {
+            cur = clone_schemachange_type(sc);
+            if (!cur) {
+                rc = ERR_SC;
+                break;
+            }
+        }
+        cur->iq = iq;
+        cur->tran = sc->tran;
+        cur->finalize = 0; /* make sure */
+        strncpy0(cur->tablename, names[i], sizeof(cur->tablename));
+
+        if (is_increase) {
+            cur->kind = SC_ADDTABLE;
+        } else {
+            char *schemabuf = NULL;
+
+            cur->kind = SC_DROPTABLE;
+            cur->same_schema = 1;
+            free(cur->newcsc2);
+            cur->newcsc2 = NULL;
+            if (get_csc2_file(names[i], -1, &schemabuf, NULL)) {
+                sc_errf(cur, "could not get schema for shard '%s'", names[i]);
+                if (cur != sc)
+                    free_schema_change_type(cur);
+                rc = ERR_SC;
+                break;
+            }
+            cur->newcsc2 = schemabuf;
+        }
+
+        iq->sc = cur;
+        rc = start_schema_change_tran(iq, NULL);
+        if (rc != SC_OK || cur->preempted == SC_ACTION_RESUME || cur->kind == SC_ALTERTABLE_PENDING) {
+            iq->sc = NULL;
+            /* link even on failure so backout frees cur and clears any running
+             * state it registered (matches start_schema_change_tran_wrapper) */
+            if (cur->nothrevent) {
+                cur->sc_next = iq->sc_pending;
+                iq->sc_pending = cur;
+            } else if (cur != sc) {
+                free_schema_change_type(cur);
+            }
+            if (rc != SC_OK) {
+                if (rc != SC_MASTER_DOWNGRADE)
+                    iq->osql_flags |= OSQL_FLAGS_SCDONE;
+                else
+                    iq->osql_flags &= ~OSQL_FLAGS_SCDONE;
+                rc = ERR_SC;
+            }
+            break;
+        }
+        iq->sc->sc_next = iq->sc_pending;
+        iq->sc_pending = iq->sc;
+    }
+
+    if (rc == SC_OK) {
+        /* Attach the reconfigured view + publish/unpublish to the first shard
+         * sc. It is at the tail of sc_pending (LIFO) so it finalizes last,
+         * after every shard has been created/dropped, swapping the in-memory
+         * view and rewriting llmeta atomically with the whole chain.
+         * Deferred to here so newview is owned by an sc only once the chain is
+         * fully built -- otherwise (early failure below) we free it ourselves. */
+        sc->newpartition = newview;
+        sc->publish = partition_publish;
+        sc->unpublish = partition_unpublish;
+        iq->osql_flags |= OSQL_FLAGS_SCDONE;
+    } else {
+        /* nothing was published; no sc owns newview, so free it here */
+        timepart_free_view(newview);
+    }
+
+    for (i = 0; i < nnames; i++)
+        free(names[i]);
+    free(names);
+
+    return rc;
+}
+
 static int _process_partition_alter_and_drop(struct ireq *iq)
 {
     struct schema_change_type *sc = iq->sc;
@@ -6869,6 +7037,10 @@ static int _process_partition_alter_and_drop(struct ireq *iq)
 
     if (sc->partition.type == PARTITION_MERGE) {
         return _process_partitioned_table_merge(iq);
+    }
+
+    if (sc->partition.type == PARTITION_RETENTION) {
+        return _process_partition_retention(iq);
     }
 
     timepart_sc_arg_t arg = {0};
@@ -6909,6 +7081,9 @@ struct schema_change_type *osqlcomm_get_schemachange(char *msg, int msglen)
     const uint8_t *p_buf_end;
     int type;
 
+    if (msglen < (int)sizeof(osql_uuid_rpl_t))
+        return NULL;
+
     p_buf = _get_txn_info(msg, &type);
     if (!p_buf)
         return NULL;
@@ -6916,10 +7091,12 @@ struct schema_change_type *osqlcomm_get_schemachange(char *msg, int msglen)
 
     sc = new_schemachange_type();
 
-    p_buf_end = p_buf + msglen;
+    p_buf_end = (const uint8_t *)msg + msglen;
     p_buf = osqlcomm_schemachange_type_get(sc, p_buf, p_buf_end);
-    if (!p_buf)
+    if (!p_buf) {
+        free_schema_change_type(sc);
         return NULL;
+    }
 
     return sc;
 }
@@ -6977,17 +7154,27 @@ int osql_process_schemachange(struct schema_change_type *sc, uuid_t uuid)
 
 /* get the table name part of the rpl request
  */
-const char *get_tablename_from_rpl(int is_uuid, const uint8_t *rpl,
+const char *get_tablename_from_rpl(int is_uuid, const uint8_t *rpl, int rpllen,
                                    int *tableversion)
 {
     osql_usedb_t dt;
     const uint8_t *p_buf =
         rpl + (is_uuid ? sizeof(osql_uuid_rpl_t) : sizeof(osql_rpl_t));
     const uint8_t *p_buf_end = p_buf + sizeof(osql_usedb_t);
+    const uint8_t *p_rpl_end = rpl + rpllen;
     const char *tablename;
 
+    if (p_buf_end > p_rpl_end)
+        return NULL;
+
     tablename = (const char *)osqlcomm_usedb_type_get(&dt, p_buf, p_buf_end);
-    if (tableversion && tablename)
+
+    if (dt.tablenamelen == 0 ||
+        dt.tablenamelen > p_rpl_end - (const uint8_t *)tablename ||
+        tablename[dt.tablenamelen - 1] != '\0')
+        return NULL;
+
+    if (tableversion)
         *tableversion = dt.tableversion;
     return tablename;
 }
@@ -7083,16 +7270,12 @@ void osql_clear_sc_running(struct ireq *iq)
 int osql_finalize_scs(struct ireq *iq, tran_type *trans)
 {
     int rc;
-    uuid_t uuid;
 
     // TODO (NC): Check why iq->sc_pending is not getting set for views
     iq->sc = iq->sc_pending;
 
     if (!iq->sc)
         return 0;
-
-    /* scl uuid */
-    comdb2uuidcpy(uuid, iq->sc_pending->uuid);
 
     while (iq->sc != NULL) {
         if (!iq->sc_locked) {
@@ -7150,8 +7333,10 @@ int osql_finalize_scs(struct ireq *iq, tran_type *trans)
         create_sqlite_master();
     }
 
-    /* remove scl */
-    rc = osql_delete_sc_list(uuid, iq->sc_tran);
+    /* remove scl; the object is keyed by the osql session uuid, saved in
+     * iq->scs_uuid -- sc->uuid is only set for TRANLEVEL_SOSQL
+     */
+    rc = osql_delete_sc_list(iq->scs_uuid, iq->sc_tran);
     if (rc) {
         error = ERR_SC;
     }
@@ -7177,6 +7362,16 @@ int osql_process_packet(struct ireq *iq, uuid_t uuid, void *trans, char **pmsg,
     const size_t tag_name_ondisk_len = 8 /*includes NUL*/;
     int type;
     char *msg = *pmsg;
+    const uint8_t *p_msg_end;
+
+    if (msglen < (int)sizeof(osql_uuid_rpl_t)) {
+        logmsg(LOGMSG_ERROR, "%s: truncated osql message, msglen %d\n",
+               __func__, msglen);
+        reqerrstr(iq, COMDB2_BLK_RC_BUF_SZ, "truncated osql message");
+        return conv_rc_sql2blkop(iq, step, -1, ERR_BADREQ, err, NULL, 0);
+    }
+
+    p_msg_end = (const uint8_t *)msg + msglen;
 
     p_buf = _get_txn_info(msg, &type);
 
@@ -7196,6 +7391,9 @@ int osql_process_packet(struct ireq *iq, uuid_t uuid, void *trans, char **pmsg,
     case OSQL_DONE_SNAP: {
         p_buf_end = p_buf + sizeof(osql_done_t);
         osql_done_t dt = {0};
+
+        if (p_buf_end > p_msg_end)
+            goto badmsg;
 
         p_buf = osqlcomm_done_type_get(&dt, p_buf, p_buf_end);
 
@@ -7262,7 +7460,16 @@ int osql_process_packet(struct ireq *iq, uuid_t uuid, void *trans, char **pmsg,
             process_defered_table(iq, ...);
         }
         */
+        if (p_buf_end > p_msg_end)
+            goto badmsg;
+
         const char *tablename = (const char *)osqlcomm_usedb_type_get(&dt, p_buf, p_buf_end);
+
+        if (dt.tablenamelen == 0 ||
+            dt.tablenamelen > p_msg_end - (const uint8_t *)tablename ||
+            tablename[dt.tablenamelen - 1] != '\0')
+            goto badmsg;
+
         if (iq->usedb && strcmp(iq->usedb->tablename, tablename) == 0) {
             assert(bdb_has_trans_tablename_locked(thedb->bdb_env, tablename, trans, TABLENAME_LOCKED_READ));
             return 0; /* already have tbl lock from before */
@@ -7300,6 +7507,10 @@ int osql_process_packet(struct ireq *iq, uuid_t uuid, void *trans, char **pmsg,
     case OSQL_DBQ_CONSUME: {
         genid_t *genid = (genid_t *)p_buf;
 
+        p_buf_end = p_buf + sizeof(genid_t);
+        if (p_buf_end > p_msg_end)
+            goto badmsg;
+
         rc = dbq_consume_genid(iq, trans, 0, *genid);
         EVENTLOG_DEBUG(
             uuidstr_t ustr;
@@ -7321,6 +7532,9 @@ int osql_process_packet(struct ireq *iq, uuid_t uuid, void *trans, char **pmsg,
             p_buf_end = p_buf + sizeof(osql_del_t);
         else
             p_buf_end = p_buf + sizeof(osql_del_t) - sizeof(unsigned long long);
+
+        if (p_buf_end > p_msg_end)
+            goto badmsg;
 
         p_buf =
             (uint8_t *)osqlcomm_del_type_get(&dt, p_buf, p_buf_end, recv_dk);
@@ -7421,8 +7635,14 @@ int osql_process_packet(struct ireq *iq, uuid_t uuid, void *trans, char **pmsg,
         else
             p_buf_end = p_buf + OSQLCOMM_INS_TYPE_LEN;
 
+        if (p_buf_end > p_msg_end)
+            p_buf_end = p_msg_end;
+
         pData =
             (uint8_t *)osqlcomm_ins_type_get(&dt, p_buf, p_buf_end, is_legacy);
+
+        if (!pData || dt.nData < 0 || dt.nData > p_msg_end - pData)
+            goto badmsg;
 
         if (gbl_enable_osql_logging) {
             int jj = 0;
@@ -7563,6 +7783,8 @@ done_delete:
         uint32_t cur_gen;
         const uint8_t *p_buf_end;
         p_buf_end = p_buf + sizeof(osql_startgen_t);
+        if (p_buf_end > p_msg_end)
+            goto badmsg;
         osqlcomm_startgen_type_get(&dt, p_buf, p_buf_end);
         cur_gen = bdb_get_rep_gen(thedb->bdb_env);
         if (cur_gen != dt.start_gen) {
@@ -7578,9 +7800,9 @@ done_delete:
 
     case OSQL_FINGERPRINT: {
         osql_fingerprint_t dt = {{0}};
-        /* p_buf_end from the struct size, as OSQL_USEDB / OSQL_STARTGEN do;
-         * the _get below still bounds-checks against it. */
         const uint8_t *p_buf_end = p_buf + sizeof(osql_fingerprint_t);
+        if (p_buf_end > p_msg_end)
+            goto badmsg;
         if (!osqlcomm_fingerprint_type_get(&dt, p_buf, p_buf_end)) {
             logmsg(LOGMSG_ERROR, "%s: failed to read OSQL_FINGERPRINT\n", __func__);
             break;
@@ -7612,8 +7834,15 @@ done_delete:
             p_buf_end = p_buf + sizeof(osql_upd_t) -
                         sizeof(unsigned long long) - sizeof(unsigned long long);
 
+        if (p_buf_end > p_msg_end)
+            goto badmsg;
+
         pData =
             (uint8_t *)osqlcomm_upd_type_get(&dt, p_buf, p_buf_end, recv_dk);
+
+        if (dt.nData < 0 || dt.nData > p_msg_end - pData)
+            goto badmsg;
+
         if (!recv_dk) {
             dt.ins_keys = -1ULL;
             dt.del_keys = -1ULL;
@@ -7758,17 +7987,14 @@ done_delete:
         const uint8_t *p_buf_end = p_buf + sizeof(osql_updcols_t);
         int i;
 
+        if (p_buf_end > p_msg_end)
+            goto badmsg;
+
         p_buf = (uint8_t *)osqlcomm_updcols_type_get(&dt, p_buf, p_buf_end);
 
-        if (gbl_enable_osql_logging) {
-            int jj;
-            uuidstr_t us;
-            logmsg(LOGMSG_DEBUG, "%s OSQL_UPDCOLS %d [\n",
-                   comdb2uuidstr(uuid, us), dt.ncols);
-            for (jj = 0; jj < dt.ncols; jj++)
-                logmsg(LOGMSG_DEBUG, "%d ", dt.clist[jj]);
-            logmsg(LOGMSG_DEBUG, "\n");
-        }
+        if (dt.ncols <= 0 ||
+            dt.ncols > (p_msg_end - p_buf_end) / (int)sizeof(int))
+            goto badmsg;
 
         if (NULL != *updCols) {
             logmsg(LOGMSG_WARN, "%s recieved multiple update columns!  (ignoring duplicates)\n",
@@ -7777,8 +8003,6 @@ done_delete:
             int sz = sizeof(int) * (dt.ncols + 1);
             *updCols = (int *)malloc(sz);
 
-            /* reset to the end of the buffer */
-            p_buf_end = p_buf + sz;
             if (!*updCols) {
                 logmsg(LOGMSG_ERROR, "%s failed to allocate memory for an upd_cols "
                                 "request, size %d\n",
@@ -7787,9 +8011,28 @@ done_delete:
                                          0);
             }
             (*updCols)[0] = dt.ncols;
+
+            /* reset to the end of the column list */
+            p_buf_end = p_buf + sizeof(int) * dt.ncols;
             for (i = 0; i < dt.ncols; i++) {
                 p_buf = (uint8_t *)buf_get(&(*updCols)[i + 1], sizeof(int),
                                            p_buf, p_buf_end);
+            }
+
+            if (!p_buf) {
+                free(*updCols);
+                *updCols = NULL;
+                goto badmsg;
+            }
+
+            if (gbl_enable_osql_logging) {
+                int jj;
+                uuidstr_t us;
+                logmsg(LOGMSG_DEBUG, "%s OSQL_UPDCOLS %d [\n",
+                       comdb2uuidstr(uuid, us), dt.ncols);
+                for (jj = 0; jj < dt.ncols; jj++)
+                    logmsg(LOGMSG_DEBUG, "%d ", (*updCols)[jj + 1]);
+                logmsg(LOGMSG_DEBUG, "\n");
             }
         }
         EVENTLOG_DEBUG(
@@ -7803,10 +8046,20 @@ done_delete:
         uint8_t *p_buf = (uint8_t *)&((osql_serial_uuid_rpl_t *)msg)->dt;
         uint8_t *p_buf_end = p_buf + sizeof(osql_serial_t);
         osql_serial_t dt = {0};
-        CurRangeArr *arr = malloc(sizeof(CurRangeArr));
-        currangearr_init(arr);
+        CurRangeArr *arr;
+
+        if (p_buf_end > p_msg_end)
+            goto badmsg;
 
         p_buf = (uint8_t *)osqlcomm_serial_type_get(&dt, p_buf, p_buf_end);
+
+        if (dt.buf_size < 0 || dt.buf_size > p_msg_end - p_buf ||
+            dt.arr_size < 0)
+            goto badmsg;
+
+        arr = malloc(sizeof(CurRangeArr));
+        currangearr_init(arr);
+
         arr->file = dt.file;
         arr->offset = dt.offset;
 
@@ -7814,6 +8067,11 @@ done_delete:
 
         p_buf = (uint8_t *)serial_readset_get(arr, dt.buf_size, dt.arr_size,
                                               p_buf, p_buf_end);
+
+        if (!p_buf) {
+            currangearr_free(arr);
+            goto badmsg;
+        }
 
         /* build up range hash */
         currangearr_build_hash(arr);
@@ -7848,7 +8106,15 @@ done_delete:
 
         p_buf_end = p_buf + sizeof(osql_index_t);
 
+        if (p_buf_end > p_msg_end)
+            goto badmsg;
+
         pData = (uint8_t *)osqlcomm_index_type_get(&dt, p_buf, p_buf_end);
+
+        if (dt.ixnum < 0 || dt.ixnum >= MAXINDEX || dt.nData < 0 ||
+            dt.nData > p_msg_end - pData)
+            goto badmsg;
+
         if (gbl_enable_osql_logging) {
             int jj = 0;
             uuidstr_t us;
@@ -7886,8 +8152,16 @@ done_delete:
     } break;
     case OSQL_QBLOB: {
         osql_qblob_t dt = {0};
-        const uint8_t *p_buf_end = p_buf + sizeof(osql_qblob_t),
-                      *blob = osqlcomm_qblob_type_get(&dt, p_buf, p_buf_end);
+        const uint8_t *p_buf_end = p_buf + sizeof(osql_qblob_t);
+
+        if (p_buf_end > p_msg_end)
+            goto badmsg;
+
+        const uint8_t *blob = osqlcomm_qblob_type_get(&dt, p_buf, p_buf_end);
+
+        if (dt.bloblen > p_msg_end - blob)
+            goto badmsg;
+
         int odhready = (dt.id & OSQL_BLOB_ODH_BIT);
 
         dt.id &= ~OSQL_BLOB_ODH_BIT;
@@ -7973,6 +8247,9 @@ done_delete:
         const uint8_t *p_buf = (const uint8_t *)msg;
         const uint8_t *p_buf_end = p_buf + sizeof(osql_dbglog_t);
 
+        if (p_buf_end > p_msg_end)
+            goto badmsg;
+
         osqlcomm_dbglog_type_get(&dbglog, p_buf, p_buf_end);
 
         if (!iq->dbglog_file)
@@ -7987,6 +8264,9 @@ done_delete:
         unsigned long long lclgenid;
 
         const uint8_t *p_buf_end = p_buf + sizeof(osql_recgenid_t);
+
+        if (p_buf_end > p_msg_end)
+            goto badmsg;
 
         osqlcomm_recgenid_type_get(&dt, p_buf, p_buf_end);
 
@@ -8059,14 +8339,14 @@ done_delete:
     } break;
 
     case OSQL_BPFUNC: {
-        uint8_t *p_buf_end = (uint8_t *)msg + sizeof(osql_bpfunc_t) + msglen;
+        const uint8_t *p_buf_end = p_msg_end;
         osql_bpfunc_t *rpl = NULL;
 
         const uint8_t *n_p_buf = osqlcomm_bpfunc_type_get(&rpl, p_buf, p_buf_end);
 
         if (n_p_buf && rpl) {
             bpfunc_lstnode_t *lnode;
-            bpfunc_t *func;
+            bpfunc_t *func = NULL;
             bpfunc_info info;
 
             info.iq = iq;
@@ -8107,20 +8387,31 @@ done_delete:
     }
 
     return 0;
+
+badmsg: {
+    uuidstr_t us;
+    logmsg(LOGMSG_ERROR,
+           "%s %s malformed osql opcode %u, msglen %d, failing the "
+           "transaction\n",
+           __func__, comdb2uuidstr(uuid, us), type, msglen);
+
+    reqerrstr(iq, COMDB2_BLK_RC_BUF_SZ, "malformed osql opcode %u", type);
+    return conv_rc_sql2blkop(iq, step, -1, ERR_BADREQ, err, NULL, 0);
+}
 }
 
-void signal_replicant_error(osql_target_t *target, unsigned long long rqid,
+void signal_replicant_error(const char *host, unsigned long long rqid,
                             uuid_t uuid, int rc, const char *msg)
 {
     struct errstat generr = {0};
     errstat_set_rcstrf(&generr, rc, msg);
-    int rc2 = osql_comm_signal_sqlthr_rc(target, rqid, uuid, 0, &generr, 0, rc);
+    int rc2 = osql_comm_signal_sqlthr_rc(host, rqid, uuid, 0, &generr, 0, rc);
     if (rc2) {
         uuidstr_t us;
         comdb2uuidstr(uuid, us);
         logmsg(LOGMSG_ERROR,
                "%s: failed to signaled rqid=[%llx %s] host=%s of error to create bplog\n",
-               __func__, rqid, us, target->host);
+               __func__, rqid, us, host);
     }
 }
 
@@ -8234,10 +8525,7 @@ done:
 
     /* notify the sql thread there will be no response! */
     if (send_rc) {
-        osql_target_t target = {0};
-        init_bplog_net(&target);
-        target.host = fromhost;
-        signal_replicant_error(&target, rqid, uuid, ERR_NOMASTER, errmsg);
+        signal_replicant_error(fromhost, rqid, uuid, ERR_NOMASTER, errmsg);
     }
 
     if (sess)
@@ -8504,13 +8792,13 @@ int osql_comm_echo(char *tohost, int stream, unsigned long long *sent,
  * It handles remote/local connectivity
  *
  */
-int osql_send_recordgenid(osql_target_t *target, unsigned long long rqid,
+int osql_send_recordgenid(const char *host, unsigned long long rqid,
                           uuid_t uuid, unsigned long long genid, int type)
 {
     int rc = 0;
     uuidstr_t us;
 
-    if (check_master(target))
+    if (check_master(host))
         return OSQL_SEND_ERROR_WRONGMASTER;
 
     if (rqid == OSQL_RQID_USE_UUID) {
@@ -8536,7 +8824,7 @@ int osql_send_recordgenid(osql_target_t *target, unsigned long long rqid,
         }
 
         type = osql_net_type_to_net_uuid_type(type);
-        target->send(target, type, buf, sizeof(recgenid_rpl), 0, NULL, 0);
+        offload_net_send(host, type, buf, sizeof(recgenid_rpl), 0, NULL, 0);
     } else {
         osql_recgenid_rpl_t recgenid_rpl = {{0}};
         uint8_t buf[OSQLCOMM_RECGENID_RPL_TYPE_LEN];
@@ -8559,7 +8847,7 @@ int osql_send_recordgenid(osql_target_t *target, unsigned long long rqid,
                    rqid, comdb2uuidstr(uuid, us), genid, genid);
         }
 
-        target->send(target, type, buf, sizeof(recgenid_rpl), 0, NULL, 0);
+        offload_net_send(host, type, buf, sizeof(recgenid_rpl), 0, NULL, 0);
     }
 
     return rc;
@@ -8622,7 +8910,7 @@ netinfo_type *osql_get_netinfo(void)
  * It handles remote/local connectivity
  *
  */
-int osql_send_schemachange(osql_target_t *target, unsigned long long rqid,
+int osql_send_schemachange(const char *host, unsigned long long rqid,
                            uuid_t uuid, struct schema_change_type *sc, int type)
 {
     int sc_protobuf = gbl_sc_protobuf;
@@ -8646,7 +8934,7 @@ int osql_send_schemachange(osql_target_t *target, unsigned long long rqid,
     uint8_t *p_buf_end = p_buf + osql_rpl_size;
     uuidstr_t us;
 
-    if (check_master(target)) {
+    if (check_master(host)) {
         if (sc_protobuf) {
             free(sc_packed);
         }
@@ -8654,7 +8942,7 @@ int osql_send_schemachange(osql_target_t *target, unsigned long long rqid,
     }
 
     /* we could this field to set the source host */
-    strcpy(sc->source_node, target->host);
+    strcpy(sc->source_node, host);
 
     if (rqid == OSQL_RQID_USE_UUID) {
         osql_uuid_rpl_t hd_uuid = {0};
@@ -8699,10 +8987,10 @@ int osql_send_schemachange(osql_target_t *target, unsigned long long rqid,
         logmsg(LOGMSG_DEBUG, "[%llu %s] send OSQL_SCHEMACHANGE %s\n", rqid, comdb2uuidstr(uuid, us), sc->tablename);
     }
 
-    return target->send(target, type, buf, osql_rpl_size, 0, NULL, 0);
+    return offload_net_send(host, type, buf, osql_rpl_size, 0, NULL, 0);
 }
 
-int osql_send_bpfunc(osql_target_t *target, unsigned long long rqid,
+int osql_send_bpfunc(const char *host, unsigned long long rqid,
                      uuid_t uuid, BpfuncArg *arg, int type)
 {
     osql_bpfunc_t *dt;
@@ -8732,7 +9020,7 @@ int osql_send_bpfunc(osql_target_t *target, unsigned long long rqid,
 
     p_buf_end = p_buf + osql_rpl_size;
 
-    if (check_master(target)) {
+    if (check_master(host)) {
         rc = OSQL_SEND_ERROR_WRONGMASTER;
         goto freemem;
     }
@@ -8774,7 +9062,7 @@ int osql_send_bpfunc(osql_target_t *target, unsigned long long rqid,
                comdb2uuidstr(uuid, us), arg->type);
     }
 
-    rc = target->send(target, type, p_buf, osql_rpl_size, 0, NULL, 0);
+    rc = offload_net_send(host, type, p_buf, osql_rpl_size, 0, NULL, 0);
 
 freemem:
     if (dt)
@@ -8794,12 +9082,8 @@ int osql_send_test(void)
     snap_info.replicant_is_able_to_retry = 0;
     snap_info.uuid[0] = 1; // just assign dummy cnonce here
     int rc;
-    osql_target_t target = {0};
 
-    init_bplog_net(&target);
-    target.host = thedb->master;
-
-    rc = osql_send_commit(&target, snap_info.uuid, 1 /*numops*/, &xerr,
+    rc = osql_send_commit(thedb->master, snap_info.uuid, 1 /*numops*/, &xerr,
                           nettype, NULL /*clnt->query_stats*/, &snap_info);
     return rc;
 }
@@ -8915,129 +9199,38 @@ int offload_net_send(const char *host, int usertype, void *data, int datalen,
     return rc;
 }
 
-/**
- * Read a commit (DONE/XERR) from a socket, used in bplog over socket
- * Timeoutms limits total amount of waiting for a commit
- *
- */
-int osql_recv_commit_rc(COMDB2BUF *sb, int timeoutms, int timeoutdeltams, int *nops,
-                        struct errstat *err)
-{
-    char hdr_buf[OSQLCOMM_UUID_RPL_TYPE_LEN];
-    osql_uuid_rpl_t hdr;
-    int left_timeoutms = timeoutms;
-    const uint8_t *p_buf;
-    const uint8_t *p_buf_end;
-    const char *part = "";
-    int rc = 0;
-    int length;
-
-    rc = osql_read_buffer((char *)&length, sizeof(length), sb, &left_timeoutms,
-                          timeoutdeltams);
-    if (rc || !left_timeoutms) {
-        part = "packet length";
-        goto error;
-    }
-
-    /* get the header */
-    rc = osql_read_buffer(hdr_buf, sizeof(hdr_buf), sb, &left_timeoutms,
-                          timeoutdeltams);
-    if (rc || !left_timeoutms) {
-        part = "header";
-        goto error;
-    }
-    if (strncmp(hdr_buf, "Error:", 6) == 0) {
-        part = "protocol";
-        goto error;
-    }
-
-    p_buf = (uint8_t *)hdr_buf;
-    p_buf_end = p_buf + sizeof(hdr_buf);
-    p_buf = osqlcomm_uuid_rpl_type_get(&hdr, p_buf, p_buf_end);
-
-    switch (hdr.type) {
-    case OSQL_DONE: {
-        char done_buf[OSQLCOMM_DONE_TYPE_LEN];
-        osql_done_t done;
-
-        rc = osql_read_buffer(done_buf, sizeof(done_buf), sb, &left_timeoutms,
-                              timeoutdeltams);
-        if (rc || !left_timeoutms) {
-            part = "done";
-            goto error;
-        }
-
-        p_buf = (uint8_t *)done_buf;
-        p_buf_end = p_buf + sizeof(done_buf);
-
-        p_buf = osqlcomm_done_type_get(&done, p_buf, p_buf_end);
-        rc = done.rc;
-        *nops = done.nops;
-        bzero(err, sizeof(*err));
-
-        break;
-    }
-    case OSQL_DONE_WITH_EFFECTS: {
-        break;
-    }
-    case OSQL_XERR: {
-        char xerr_buf[ERRSTAT_LEN];
-
-        rc = osql_read_buffer(xerr_buf, sizeof(xerr_buf), sb, &left_timeoutms,
-                              timeoutdeltams);
-        if (rc || !left_timeoutms) {
-            part = "xerr";
-            goto error;
-        }
-
-        p_buf = (uint8_t *)xerr_buf;
-        p_buf_end = p_buf + sizeof(xerr_buf);
-
-        p_buf = osqlcomm_errstat_type_get(err, p_buf, p_buf_end);
-        *nops = 0;
-        rc = errstat_get_rc(err);
-
-        break;
-    }
-    default:
-        logmsg(LOGMSG_ERROR, "%s Unhandled return code %d\n", __func__,
-               hdr.type);
-        abort();
-    }
-
-    return rc;
-
-error:
-    logmsg(LOGMSG_ERROR, "%s %s reading rc from master, %s\n", __func__,
-           (left_timeoutms) ? "failed" : "timeout", part);
-    return ERR_NOMASTER;
-}
-
 /* check if we need to get tpt lock */
 int need_views_lock(char *msg, int msglen, int use_uuid)
 {
     const uint8_t *p_buf, *p_buf_end;
+    size_t hdrlen = use_uuid ? sizeof(osql_uuid_rpl_t) : sizeof(osql_rpl_t);
+    int rc;
+
+    if (msglen < (int)hdrlen)
+        return -1;
+
+    p_buf = (const uint8_t *)msg;
+    p_buf_end = (const uint8_t *)msg + msglen;
 
     if (use_uuid) {
         osql_uuid_rpl_t rpl;
-        p_buf = (const uint8_t *)msg;
-        p_buf_end = (uint8_t *)p_buf + sizeof(rpl);
-        p_buf = osqlcomm_uuid_rpl_type_get(&rpl, p_buf, p_buf_end);
+        p_buf = osqlcomm_uuid_rpl_type_get(&rpl, p_buf, p_buf + sizeof(rpl));
     } else {
         osql_rpl_t rpl;
-        p_buf = (const uint8_t *)msg;
-        p_buf_end = (uint8_t *)p_buf + sizeof(rpl);
-        p_buf = osqlcomm_rpl_type_get(&rpl, p_buf, p_buf_end);
+        p_buf = osqlcomm_rpl_type_get(&rpl, p_buf, p_buf + sizeof(rpl));
     }
 
     osql_bpfunc_t *rpl = NULL;
-    p_buf_end = (const uint8_t *)p_buf + sizeof(osql_bpfunc_t) + msglen;
     const uint8_t *n_p_buf = osqlcomm_bpfunc_type_get(&rpl, p_buf, p_buf_end);
 
-    if (!n_p_buf || !rpl)
+    if (!n_p_buf || !rpl) {
+        free(rpl);
         return -1;
+    }
 
-    return bpfunc_check(rpl->data, rpl->data_len, BPFUNC_TIMEPART_RETENTION);
+    rc = bpfunc_check(rpl->data, rpl->data_len, BPFUNC_TIMEPART_RETENTION);
+    free(rpl);
+    return rc;
 }
 
 #define GETI(field) \

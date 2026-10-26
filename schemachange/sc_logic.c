@@ -662,6 +662,13 @@ struct {
     {0, 0, NULL, NULL, do_default_cons, finalize_default_cons},
 };
 
+int sc_kind_runs_do_ddl(int kind)
+{
+    if (kind <= SC_INVALID || kind >= SC_LAST)
+        return 0;
+    return do_schema_change_if[kind].run_do_ddl;
+}
+
 static int do_schema_change_tran_int(sc_arg_t *arg)
 {
     struct ireq *iq = arg->iq;
@@ -1802,6 +1809,13 @@ int backout_schema_changes(struct ireq *iq, tran_type *tran)
             }
         }
         /* TODO: (NC) Also delete view? */
+        /* a retention change carries a reconfigured view that publish would
+         * have handed to the views list; since we are backing out (publish did
+         * not run, or it cleared newpartition on success), free it here */
+        if (s->partition.type == PARTITION_RETENTION && s->newpartition) {
+            timepart_free_view(s->newpartition);
+            s->newpartition = NULL;
+        }
         sc_del_unused_files_tran(s->db, tran);
         s = iq->sc = s->sc_next;
     }

@@ -482,7 +482,17 @@ enum RECORD_WRITE_TYPES {
 enum RECOVER_DEADLOCK_FLAGS {
     RECOVER_DEADLOCK_PTRACE = 0x00000001,
     RECOVER_DEADLOCK_FORCE_FAIL = 0x00000002,
-    RECOVER_DEADLOCK_IGNORE_DESIRED= 0x00000004
+    RECOVER_DEADLOCK_IGNORE_DESIRED = 0x00000004,
+    /* Release page locks only: close the bdb cursors (which drops their page
+     * locks, since these cursors are opened on a bare lockerid with no txn, so
+     * __db_lput releases at close) but keep the curtran.  The curtran's
+     * lockerid owns the table locks, so those are RETAINED -- a schema change
+     * cannot slip in, because its transaction is replayed on the replicant by
+     * __lock_get_list() acquiring the master-recorded lock set, which includes
+     * the table write lock and therefore blocks against our table read lock.
+     * Skips put_curtran/get_curtran (and hence the cursor repositioning and
+     * lock re-acquisition those imply). */
+    RECOVER_DEADLOCK_PAGELOCKS_ONLY = 0x00000008
 };
 
 enum CURTRAN_FLAGS { CURTRAN_RECOVERY = 0x00000001 };
@@ -1248,17 +1258,6 @@ enum OSQL_REQ_TYPE {
 typedef struct blocksql_tran blocksql_tran_t;
 typedef struct sess_impl sess_impl_t;
 
-enum osql_target_type { OSQL_OVER_NET = 1, OSQL_OVER_SOCKET = 2 };
-struct osql_target {
-    enum osql_target_type type;
-    unsigned is_ondisk;
-    const char *host;
-    COMDB2BUF *sb;
-    int (*send)(struct osql_target *target, int usertype, void *data,
-                int datalen, int nodelay, void *tail, int tailen);
-};
-typedef struct osql_target osql_target_t;
-
 struct osql_sess {
 
     /* request part */
@@ -1287,7 +1286,7 @@ struct osql_sess {
     unsigned is_final : 1;
 
     /* from sorese */
-    osql_target_t target; /* replicant machine; host is NULL if local */
+    const char *target_host; /* replicant machine; NULL if local */
     int nops;         /* if no error, how many updated rows were performed */
     int rcout;        /* store here the block proc main error */
 
@@ -1295,7 +1294,6 @@ struct osql_sess {
     blocksql_tran_t *tran;
     LISTC_T(struct schema_change_type) scs; /* schema changes in session */
     int is_tptlock;   /* needs tpt locking */
-    int is_cancelled; /* 1 if session is cancelled */
 
     /* 2pc maintained in session */
     unsigned is_participant : 1;
@@ -1670,6 +1668,7 @@ extern int gbl_authorization_cache_max;
 extern int gbl_authentication_cache_ageout;
 extern int gbl_authorization_cache_ageout;
 extern int gbl_cache_authz_perms;
+extern int gbl_principal_authz_cache_enabled;
 extern int gbl_iam_verbosity;
 extern int gbl_iam_decision_history;
 extern int gbl_iam_drop_raw_metrics;
@@ -1909,7 +1908,6 @@ extern int gbl_max_columns_soft_limit;
 extern int gbl_use_plan;
 
 extern int gbl_num_record_converts;
-extern int gbl_num_record_upgrades;
 
 extern int gbl_enable_sql_stmt_caching;
 
@@ -1957,8 +1955,6 @@ extern int gbl_dohsql_full_queue_poll_msec;
 extern int gbl_dohsql_max_threads;
 extern int gbl_dohsql_pool_thr_slack;
 extern int gbl_dohsql_sc_max_threads;
-extern int gbl_sockbplog;
-extern int gbl_sockbplog_sockpool;
 extern int gbl_gen_shard_verbose;
 extern int gbl_logical_live_sc;
 
@@ -2730,6 +2726,8 @@ void dbgtrace(int, char *, ...);
 int get_sqlite_entry_size(struct sql_thread *thd, int n);
 void *get_sqlite_entry(struct sql_thread *thd, int n);
 struct dbtable *get_sqlite_db(struct sql_thread *thd, int iTable, int *ixnum);
+/* table name for a rootpage; safe to use after the table has been dropped */
+const char *get_sqlite_tblname(struct sql_thread *thd, int iTable);
 
 int schema_var_size(struct schema *sc);
 int handle_ireq(struct ireq *iq);

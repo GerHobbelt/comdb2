@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-bash -n "$0" | exit 1
+bash -n "$0" || exit 1
 
 ################################################################################
 
@@ -52,7 +52,7 @@ function fastinit
     return 0
 }
 
-TZ="US/Eastern"
+TZ="America/New_York"
 
 # Iterate through input files
 for testcase in $files ; do

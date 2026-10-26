@@ -36,9 +36,11 @@
 #include <sys/poll.h>
 #include "debug_switches.h"
 #include "alias.h"
+#include "comdb2.h"
 
 extern int gbl_maxretries;
 extern int gbl_disable_access_controls;
+extern int gbl_uses_password;
 extern int get_csc2_version_tran(const char *table, tran_type *tran);
 extern int get_csc2_file_tran(const char *table, int version, char **text, int *len,
                                 tran_type *tran);
@@ -8897,86 +8899,6 @@ int bdb_table_version_update(bdb_state_type *bdb_state, tran_type *tran,
 }
 
 /**
- *  Delete the TABLE VERSION ENTRY for table "bdb_state->name"
- *
- */
-int bdb_table_version_delete(bdb_state_type *bdb_state, tran_type *tran,
-                             int *bdberr)
-{
-    struct llmeta_sane_table_version schema_version;
-    char *tblname = bdb_state->name;
-    unsigned long long version;
-    char key[LLMETA_IXLEN] = {0};
-    uint8_t *p_buf, *p_buf_end;
-    int len;
-    int rc;
-
-    if (unlikely(!tran || !tblname || !bdberr)) {
-        logmsg(LOGMSG_ERROR, "%s: NULL argument\n", __func__);
-        if (bdberr)
-            *bdberr = BDBERR_BADARGS;
-        return -1;
-    }
-
-    /*fail if the db isn't open*/
-    if (unlikely(!llmeta_bdb_state)) {
-        logmsg(LOGMSG_ERROR, "%s: low level meta table not yet open,"
-                        "you must run bdb_llmeta_open\n",
-                __func__);
-        *bdberr = BDBERR_MISC;
-        return -1;
-    }
-    if (unlikely(bdb_get_type(llmeta_bdb_state) != BDBTYPE_LITE)) {
-        logmsg(LOGMSG_ERROR, "%s: llmeta db not lite\n", __func__);
-        *bdberr = BDBERR_BADARGS;
-        return -1;
-    }
-
-    /* input validation */
-    len = strlen(bdb_state->name) + 1;
-    if (unlikely(len > sizeof(schema_version.tblname))) {
-        logmsg(LOGMSG_ERROR, "%s: tablename too long %zu\n", __func__,
-               strlen(bdb_state->name));
-        *bdberr = BDBERR_BADARGS;
-        return -1;
-    }
-
-    /* find the existing record, if any */
-    rc = bdb_table_version_select(bdb_state->name, tran, &version, bdberr);
-    if (rc) {
-        *bdberr = BDBERR_MISC;
-        return -1;
-    }
-
-    /* add the key type */
-    bzero(&schema_version, sizeof(schema_version));
-    schema_version.file_type = LLMETA_TABLE_VERSION;
-    strncpy0(schema_version.tblname, bdb_state->name,
-             sizeof(schema_version.tblname));
-
-    p_buf = (uint8_t *)key;
-    p_buf_end = p_buf + LLMETA_IXLEN;
-
-    /* put onto buffer */
-    if (!(p_buf = llmeta_sane_table_version_put(&schema_version, p_buf,
-                                                p_buf_end))) {
-        logmsg(LOGMSG_ERROR, "%s: llmeta_sane_table_version_put returns NULL\n",
-                __func__);
-        *bdberr = BDBERR_MISC;
-        return -1;
-    }
-
-    /* delete old entry */
-    rc = bdb_lite_exact_del(llmeta_bdb_state, tran, key, bdberr);
-    if ((rc || *bdberr != BDBERR_NOERROR) && *bdberr != BDBERR_DEL_DTA) {
-        return rc;
-    }
-
-    *bdberr = BDBERR_NOERROR;
-    return 0;
-}
-
-/**
  *  Select the TABLE VERSION ENTRY for table "bdb_state->name".
  *  If an entry doesn't exist, version 0 is returned
  *
@@ -10511,7 +10433,7 @@ static int bdb_process_each_entry_resumable(bdb_state_type *bdb_state, tran_type
     uint8_t *out;
     uint8_t nxt[LLMETA_IXLEN];
     int rc;
-    int irc = 0;
+    int irc;
     void *searchkey;
     int searchkeylen;
 
@@ -10538,13 +10460,19 @@ static int bdb_process_each_entry_resumable(bdb_state_type *bdb_state, tran_type
             break;
         }
 
+        /* Stopped early: resume from this entry next time. */
         if ((irc = (*func)(bdb_state, tran, arg, out)) != 0)
-            break;
+            return irc;
 
         rc = bdb_lite_fetch_keys_fwd_tran(llmeta_bdb_state, tran, out, nxt, 1, &fnd, bdberr);
-        memcpy(out, nxt, LLMETA_IXLEN);
+        if (rc == 0 && fnd == 1)
+            memcpy(out, nxt, LLMETA_IXLEN);
     }
-    return irc ? irc : rc;
+
+    /* Done or failed: the next scan starts over. */
+    free(*resume);
+    *resume = NULL;
+    return rc;
 }
 
 static int table_version_callback(bdb_state_type *bdb_state, tran_type *tran, void *arg,
@@ -10803,15 +10731,34 @@ static int password_cmp(const void *key1, const void *key2, int len)
     return CRYPTO_memcmp(key1, key2, PASSWD_HASH_SZ);
 }
 
-void init_password_cache()
+static void warn_empty_passwords(void)
 {
-    if (gbl_max_password_cache_size <= 0) {
+    char **users;
+    int nusers;
+
+    if (!gbl_uses_password)
+        return;
+
+    if (bdb_user_get_all(&users, &nusers) != 0) {
+        logmsg(LOGMSG_ERROR, "%s: failed to retrieve users\n", __func__);
         return;
     }
-    password_cache = lrucache_init(password_hash, password_cmp, free,
-                                   offsetof(password_cache_entry_t, lnk),
-                                   offsetof(password_cache_entry_t, key),
-                                   PASSWD_HASH_SZ, gbl_max_password_cache_size);
+
+    for (int i = 0; i < nusers; ++i) {
+        if (strcasecmp(users[i], DEFAULT_USER) != 0 && bdb_user_password_check(NULL, users[i], "", NULL) == 0)
+            logmsg(LOGMSG_WARN, "Password authentication enabled for user '%s' with an empty password\n", users[i]);
+        free(users[i]);
+    }
+    free(users);
+}
+
+void init_password_cache()
+{
+    if (gbl_max_password_cache_size > 0)
+        password_cache =
+            lrucache_init(password_hash, password_cmp, free, offsetof(password_cache_entry_t, lnk),
+                          offsetof(password_cache_entry_t, key), PASSWD_HASH_SZ, gbl_max_password_cache_size);
+    warn_empty_passwords();
 }
 
 void destroy_password_cache()
@@ -11166,10 +11113,10 @@ int bdb_rename_table_metadata(bdb_state_type *bdb_state, tran_type *tran,
     if (rc)
         return rc;
 
-    /* delete old name's table_version entry */
-    rc = bdb_table_version_delete(bdb_state, tran, bdberr);
-    if (rc)
-        return rc;
+    /* Note: the old name's table_version entry is intentionally left in
+     * place as a tombstone (mirroring drop table), so that if a table is
+     * later created with the vacated old name, its version does not reset
+     * to 0. */
 
     /* rename files finally, with new versions */
     rc = bdb_rename_files(bdb_state, tran, newname, bdberr);

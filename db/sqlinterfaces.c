@@ -95,7 +95,6 @@
 #include "comdb2_query_preparer.h"
 #include "string_ref.h"
 
-#include "osqlsqlsocket.h"
 #include <net_appsock.h>
 #include <typessql.h>
 #include <sqlwriter.h>
@@ -2832,19 +2831,48 @@ static int check_thd_gen(struct sqlthdstate *thd, struct sqlclntstate *clnt, int
     return SQLITE_OK;
 }
 
-int release_locks_int(const char *trace, const char *func, int line, struct sqlclntstate *clnt)
+static const char *rlocks_reason_str(rlocks_reason_t reason)
 {
+    switch (reason) {
+    case RLOCKS_REASON_SI_LOCKWAIT:
+        return "replication is waiting on si-session";
+    case RLOCKS_REASON_LOCKWAIT:
+        return "replication is waiting on session";
+    case RLOCKS_REASON_RANDOM:
+        return "random release";
+    case RLOCKS_REASON_LOCK_DESIRED:
+        return "release locks on emit-row for lock-desired";
+    case RLOCKS_REASON_EMIT_ROW:
+        return "release locks on emit-row";
+    case RLOCKS_REASON_LONG_REPWAIT:
+        return "long repwait at emit-row";
+    case RLOCKS_REASON_SLOW_READER:
+        return "slow reader";
+    default:
+        return "unknown";
+    }
+}
+
+int release_locks_int(rlocks_reason_t reason, const char *func, int line, struct sqlclntstate *clnt, uint32_t rd_flags)
+{
+    struct sql_thread *thd = pthread_getspecific(query_info_key);
     if (!clnt) {
-        struct sql_thread *thd = pthread_getspecific(query_info_key);
         if (thd) clnt = thd->clnt;
     }
     if (!clnt || !clnt->dbtran.cursor_tran) return -1;
     extern int gbl_sql_release_locks_trace;
     if (gbl_sql_release_locks_trace) {
         logmsg(LOGMSG_USER, "Releasing locks for lockid %d, %s\n",
-               bdb_get_lid_from_cursortran(clnt->dbtran.cursor_tran), trace);
+               bdb_get_lid_from_cursortran(clnt->dbtran.cursor_tran), rlocks_reason_str(reason));
     }
-    return recover_deadlock_flags(thedb->bdb_env, clnt, NULL, -1, func, line, 0);
+    /* Before dropping locks for a page-lock waiter, sync any lagging deferred
+       data cursors to their paired index cursor's genid so a deferred seek
+       resolved after the release still finds its row (see
+       sync_index_data_cursors). */
+    if ((reason == RLOCKS_REASON_LOCKWAIT || (rd_flags & RECOVER_DEADLOCK_PAGELOCKS_ONLY)) && thd &&
+        clnt->recover_deadlock_sync_dta && !clnt->recover_deadlock_skip_sync_dta)
+        sync_index_data_cursors(thd);
+    return recover_deadlock_flags(thedb->bdb_env, clnt, NULL, -1, func, line, rd_flags);
 }
 
 /* Release-locks if rep-thread is blocked longer than this many ms */
@@ -2860,7 +2888,7 @@ int release_locks_on_emit_row(struct sqlclntstate *clnt)
 
     /* Always release if we're emitting during a master change */
     if (bdb_lock_desired(thedb->bdb_env))
-        return release_locks_int("release locks on emit-row for lock-desired", __func__, __LINE__, clnt);
+        return release_locks_int(RLOCKS_REASON_LOCK_DESIRED, __func__, __LINE__, clnt, 0);
 
     /* Short circuit if check-waiters or tunable is disabled */
     if (!gbl_locks_check_waiters)
@@ -2872,7 +2900,7 @@ int release_locks_on_emit_row(struct sqlclntstate *clnt)
     /* Release locks randomly for testing */
     if (gbl_sql_random_release_interval &&
         !(rand() % gbl_sql_random_release_interval))
-        return release_locks_int("random release emit-row", __func__, __LINE__, clnt);
+        return release_locks_int(RLOCKS_REASON_RANDOM, __func__, __LINE__, clnt, 0);
 
     /* Short circuit if we don't have any waiters */
     if (!bdb_curtran_has_waiters(thedb->bdb_env, clnt->dbtran.cursor_tran))
@@ -2880,12 +2908,12 @@ int release_locks_on_emit_row(struct sqlclntstate *clnt)
 
     /* We're emitting a row & have waiters */
     if (!gbl_rep_wait_release_ms || thedb->master == gbl_myhostname)
-        return release_locks_int("release locks on emit-row", __func__, __LINE__, clnt);
+        return release_locks_int(RLOCKS_REASON_EMIT_ROW, __func__, __LINE__, clnt, 0);
 
     /* We're emitting a row and are blocking replication */
     if (rep_lock_time_ms &&
         (comdb2_time_epochms() - rep_lock_time_ms) > gbl_rep_wait_release_ms)
-        return release_locks_int("long repwait at emit-row", __func__, __LINE__, clnt);
+        return release_locks_int(RLOCKS_REASON_LONG_REPWAIT, __func__, __LINE__, clnt, 0);
 
     return 0;
 }
@@ -3379,6 +3407,10 @@ static int get_prepared_stmt_int(struct sqlthdstate *thd,
 
         sqlite3_resetclock(rec->stmt);
         thr_set_current_sql(rec->sql);
+
+        /* Unconditional: show role 'R' even when fingerprinting is off and there
+         * is no fingerprint to pair with it. Cleared in sqlite_done(). */
+        bdb_fingerprint_rtstats_set_role(BDB_FP_ROLE_SQL);
 
         /* t is this fingerprint's gbl_fingerprint_hash entry (NULL until its
          * first execution completes); pass its presence as has_main_entry. */
@@ -4081,8 +4113,8 @@ static int run_stmt(struct sqlthdstate *thd, struct sqlclntstate *clnt,
             if (rc)
                 return rc;
         } else {
-            postponed_write = 1;
-            send_row(clnt, stmt, row_id, 1, NULL);
+            /* only claim a postponed row if the save succeeded */
+            postponed_write = (send_row(clnt, stmt, row_id, 1, NULL) == 0);
         }
 
         rowcount++;
@@ -4131,9 +4163,9 @@ static void handle_sqlite_error(struct sqlthdstate *thd,
 static void sqlite_done(struct sqlthdstate *thd, struct sqlclntstate *clnt,
                         struct sql_state *rec, int outrc)
 {
-    /* Mirror the guard on the paired ..._set() in get_prepared_stmt_int(). */
-    if (gbl_fingerprint_queries)
-        bdb_fingerprint_rtstats_clear();
+    /* Unguarded, mirroring the unconditional ..._set_role() in
+     * get_prepared_stmt_int(): a role is armed even with fingerprinting off. */
+    bdb_fingerprint_rtstats_clear();
 
     sqlite3_stmt *stmt = rec->stmt;
     int distributed = 0;
@@ -4759,7 +4791,7 @@ void clnt_to_ruleset_item_criteria(
       clnt->current_user.have_name ? clnt->current_user.name : NULL;
   context->zSql = clnt->sql;
   context->pFingerprint = clnt->work.aFingerprint;
-  clnt->plugin.get_authdata(clnt);
+  clnt->authdata = clnt->plugin.get_authdata(clnt);
   context->zIdentity = clnt->externalAuthUser;
 }
 
@@ -5661,10 +5693,6 @@ void reset_clnt(struct sqlclntstate *clnt, int initial)
     clnt->continued_on_chunk_verify_error = 0;
     clnt->multiline = 0;
 
-    if (gbl_sockbplog) {
-        init_bplog_socket(clnt);
-    }
-
     if (clnt->modsnap_in_progress) {
         clear_modsnap_state(clnt);
     }
@@ -5738,7 +5766,7 @@ static int recover_deadlock_sbuf(struct sqlclntstate *clnt)
 
     /* Sql thread */
     if (thd) {
-        if (release_locks_int("slow reader", __func__, __LINE__, clnt) != 0) {
+        if (release_locks_int(RLOCKS_REASON_SLOW_READER, __func__, __LINE__, clnt, 0) != 0) {
             assert(bdb_lockref() == 0);
             logmsg(LOGMSG_ERROR, "%s release_locks failed\n", __func__);
             return 1;

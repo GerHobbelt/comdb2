@@ -1379,9 +1379,19 @@ const struct berkdb_thread_stats *bdb_get_process_stats(void);
  * [0][1] SQL execution, [2][3] master write-apply, [4][5] replicant apply. */
 #define BDB_FINGERPRINT_RTSTATS_NCOUNTS 6
 
+/* Mirrors BB_BERKDB_FP_ROLE_* (berkdb/build/db.h), asserted equal in bdb.c. Picks
+ * the page-in counter pair to bill and the role comdb2_locks reports. */
+#define BDB_FP_ROLE_NONE 0
+#define BDB_FP_ROLE_SQL 1   /* 'R' -- SQL statement execution */
+#define BDB_FP_ROLE_WRITE 2 /* 'W' -- master applying a write schedule */
+#define BDB_FP_ROLE_APPLY 3 /* 'A' -- replicant applying from the log */
+
 void bdb_fingerprint_rtstats_set(const unsigned char *fingerprint, size_t fplen, int has_main_entry);
 void bdb_fingerprint_rtstats_set_write(const unsigned char *fingerprint, size_t fplen, int has_main_entry);
 void bdb_fingerprint_rtstats_set_apply(const unsigned char *fingerprint, size_t fplen, int has_main_entry);
+/* Declare a role with no fingerprint, so work that has none is still
+ * attributable. Pairs with bdb_fingerprint_rtstats_clear(). */
+void bdb_fingerprint_rtstats_set_role(int role);
 void bdb_fingerprint_rtstats_clear(void);
 int bdb_fingerprint_rtstats_get(const unsigned char *fingerprint, size_t fplen,
                                 uint64_t counts[BDB_FINGERPRINT_RTSTATS_NCOUNTS]);
@@ -2290,12 +2300,6 @@ int bdb_table_version_update(bdb_state_type *bdb_state, tran_type *tran,
                              unsigned long long val, int *bdberr);
 
 /**
- *  Delete the TABLE VERSION ENTRY for table "bdb_state->name"
- *
- */
-int bdb_table_version_delete(bdb_state_type *bdb_state, tran_type *tran,
-                             int *bdberr);
-/**
  *  Select the TABLE VERSION ENTRY for table "bdb_state->name".
  *  If an entry doesn't exist, version 0 is returned
  *
@@ -2522,8 +2526,22 @@ int bdb_queuedb_has_seq(bdb_state_type *);
 void dispatch_waiting_clients(void);
 
 struct sqlclntstate;
-int release_locks_int(const char *trace, const char *func, int line, struct sqlclntstate *);
-#define release_locks(trace) release_locks_int(trace, __func__, __LINE__, NULL)
+typedef enum {
+    RLOCKS_REASON_SI_LOCKWAIT,  /* page lock waiter on SI/serial session */
+    RLOCKS_REASON_LOCKWAIT,     /* page lock waiter on non-SI session */
+    RLOCKS_REASON_RANDOM,       /* random release (testing) */
+    RLOCKS_REASON_LOCK_DESIRED, /* global BDB write lock desired */
+    RLOCKS_REASON_EMIT_ROW,     /* waiters at row emit */
+    RLOCKS_REASON_LONG_REPWAIT, /* long rep wait at row emit */
+    RLOCKS_REASON_SLOW_READER,  /* slow reader */
+} rlocks_reason_t;
+int release_locks_int(rlocks_reason_t reason, const char *func, int line, struct sqlclntstate *, uint32_t rd_flags);
+/* full release: drops page locks AND the curtran (hence table locks) */
+#define release_locks(reason) release_locks_int(reason, __func__, __LINE__, NULL, 0)
+/* narrow release: drops page locks but keeps the curtran, so table locks are
+ * retained and a schema change cannot run inside the window (see
+ * RECOVER_DEADLOCK_PAGELOCKS_ONLY) */
+#define release_pagelocks(reason) release_locks_int(reason, __func__, __LINE__, NULL, RECOVER_DEADLOCK_PAGELOCKS_ONLY)
 
 int bdb_keylen(bdb_state_type *bdb_state, int ixnum);
 

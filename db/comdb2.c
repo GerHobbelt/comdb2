@@ -256,6 +256,7 @@ int gbl_authorization_cache_max = 4000;
 int gbl_authentication_cache_ageout = 900;
 int gbl_authorization_cache_ageout = 600;
 int gbl_cache_authz_perms = 1;
+int gbl_principal_authz_cache_enabled = 0;
 int gbl_iam_verbosity = 0;
 int gbl_iam_decision_history = 1;
 int gbl_iam_drop_raw_metrics = 0;
@@ -373,6 +374,7 @@ int gbl_debug_omit_idx_write;
 int gbl_debug_ix_addk_nomaster;
 int gbl_debug_ix_addk_nomaster_skip;
 int gbl_debug_omit_blob_write;
+int gbl_tolerate_missing_keys_on_delete;
 int gbl_debug_pack_fail_size;
 int gbl_debug_omit_zap_on_rebuild = 0;
 int gbl_debug_txn_sleep = 0;
@@ -486,6 +488,7 @@ int gbl_utxnid_log = 1;
  * commit-LSN (utxnid) map, which is a per-committed-transaction memory cost
  * that only snapshot isolation needs. */
 int gbl_snapshot_isolation = 1;
+int gbl_log_cksum_prev = 1;
 int gbl_test_commit_lsn_map = 0;
 
 /* how many times we retry osql for verify */
@@ -6623,6 +6626,3 @@ static void create_service_file(const char *lrlname)
 #endif
     return;
 }
-
-
-

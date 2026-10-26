@@ -288,6 +288,7 @@ update_startlsn_printstep|  off |Print steps walked in update_startlsn code
 use_blkseq|  on |Enable blkseq
 use_fastseed_for_comdb2_seqno|  off |Use fastseed instead of context for comdb2_seqno unique values
 utxnid_log|on|When enabled, 8-byte transaction IDs will be written to log records.
+log_cksum_prev|on|When enabled, each log record carries the checksum of the previous log record, letting a replicant match on any log record instead of only on a commit record.  Disabled under `legacy_defaults`.  When upgrading from a version without this tunable, run with it off until every node runs the new binary; a node cannot be downgraded while its logs still contain chained records.
 verbose_net|  off |Net prints lots of messages
 verbose_toblock_backouts|  off |print verbose toblock backout trace
 verbose_waiter_flag|  off |Print trace setting the waiter flag in lock code
@@ -815,7 +816,6 @@ These options are toggle-able at runtime.
 |disable_sparse_lockerid_map | | Disables enable_sparse_lockerid_map
 |disable_sql_dlmalloc | not set | If set, will use default system malloc for SQL state machines.  By default, each thread running SQL gets a dedicated memory pool.
 |disable_temptable_pool | | Disables the pool of temp tables set by `temptable_limit`, temp tables are created as needed.
-|disable_upgrade_ahead | | Disables `enable_upgrade_ahead`
 |disallow | | See [permissioning commands](#allowdisallow-commands)
 |do | | At the end of processing config files, execute the rest of this line as an operational command, see [operational Commands](commands.html)
 |dump_cache_max_pages | 0 | Maximum number of pages that will be written into the default pagelist
@@ -838,7 +838,6 @@ These options are toggle-able at runtime.
 |enable_sparse_lockerid_map | set | If set, allocates a sparse map of lockers for deadlock resolution
 |enable_sql_stmt_caching | not set | Enable caching of query plans.  If followed by "all" will cache all queries, including those without parameters.
 |enable_tagged_api | 0 |
-|enable_upgrade_ahead | not set | Occasionally update read records to the newest schema version (saves some processing when reading them later)
 |externalauth| off | Enable use of external auth plugin
 |forbid_remote_admin | set | Disallow admin SQL sessions unless it is on the same machine as the database
 |gbl_exit_on_pthread_create_fail  |1           | If set, database will exit if thread pools aren't able to create threads.
@@ -920,8 +919,6 @@ These options are toggle-able at runtime.
 |setattr | | Change bdb tunables - see [bdb tunables](#bdbattr-tunables)
 |setclass | | See [permissioning commands](#allowdisallow-commands)
 |setsqlattr | | See (SQL tunables)[#sql-tunables]
-|sockbplog_sockpool | off | Osql bplog sent over sockets is using local sockpool
-|sockbplog| off | Osql bplog is sent from replicants to master on their own socket
 |sql_time_threshold | 5000 (ms) | Sets the threshold time in ms after which queries are reported as running a long time.
 |sql_tranlevel_default | | Sets the default SQL transaction level for the database, see (SQL transaction levels)[#sql-transaction-levels]
 |sqlenginepool | | See [thread pools](#thread-pools)

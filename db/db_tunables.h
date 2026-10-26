@@ -339,6 +339,13 @@ REGISTER_TUNABLE("debug_all_prepare_leak", "Prepare and leak all transactions. (
                  &gbl_all_prepare_leak, 0, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("sleep_before_dispatch", "Sleep before dispatching on master. (Default: 0)", TUNABLE_INTEGER,
                  &gbl_debug_sleep_before_dispatch, EXPERIMENTAL | INTERNAL, NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("sleep_in_sqlsession_rc",
+                 "Sleep this long holding the checkboard entry lock in osql_chkboard_sqlsession_rc. (Default: 0)",
+                 TUNABLE_INTEGER, &gbl_debug_sleep_in_sqlsession_rc, EXPERIMENTAL | INTERNAL, NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("sleep_after_commitrc_timeout",
+                 "Sleep this long after a commit-rc timeout, before unregistering from the checkboard. (Default: 0)",
+                 TUNABLE_INTEGER, &gbl_debug_sleep_after_commitrc_timeout, EXPERIMENTAL | INTERNAL, NULL, NULL, NULL,
+                 NULL);
 REGISTER_TUNABLE("debug_sleep_before_prepare", "Sleep for 5 seconds before preparing. (Default: off)", TUNABLE_BOOLEAN,
                  &gbl_debug_sleep_before_prepare, EXPERIMENTAL | INTERNAL, NULL, NULL, NULL, NULL);
 #ifdef COMDB2_TEST
@@ -383,9 +390,6 @@ REGISTER_TUNABLE("temptable_recreate_size", "Sets temptable re-create size thres
                  TUNABLE_INTEGER, &gbl_temptable_recreate_size, 0, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("disable_temptable_pool", "Sets 'temptable_limit' to 0.",
                  TUNABLE_BOOLEAN, &gbl_temptable_pool_capacity,
-                 INVERSE_VALUE | READONLY | NOARG, NULL, NULL, NULL, NULL);
-REGISTER_TUNABLE("disable_upgrade_ahead", "Sets 'enable_upgrade_ahead' to 0.",
-                 TUNABLE_BOOLEAN, &gbl_num_record_upgrades,
                  INVERSE_VALUE | READONLY | NOARG, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("disallow_portmux_route", "Disables 'allow_portmux_route'",
                  TUNABLE_BOOLEAN, &gbl_pmux_route_enabled,
@@ -542,12 +546,6 @@ REGISTER_TUNABLE("enable_tagged_api",
                  "Enables tagged api requests. (Default: on)", TUNABLE_BOOLEAN,
                  &gbl_disable_tagged_api, INVERSE_VALUE | NOARG, NULL, NULL,
                  NULL, NULL);
-REGISTER_TUNABLE("enable_upgrade_ahead",
-                 "Occasionally update read records to the newest schema "
-                 "version (saves some processing when reading them later). "
-                 "(Default: off)",
-                 TUNABLE_INTEGER, &gbl_num_record_upgrades, READONLY | NOARG,
-                 NULL, NULL, enable_upgrade_ahead_update, NULL);
 REGISTER_TUNABLE("epochms_repts", NULL, TUNABLE_BOOLEAN,
                  &gbl_berkdb_epochms_repts, READONLY | NOARG, NULL, NULL, NULL,
                  NULL);
@@ -1342,6 +1340,12 @@ REGISTER_TUNABLE("debug.alter_sequences_sleep",
                  "Sleep for 10 seconds before setting sequence to highest value found in existing column during alter "
                  "table 10 seconds prior (Default: 0)",
                  TUNABLE_BOOLEAN, &gbl_debug_alter_sequences_sleep, INTERNAL, NULL, NULL, NULL, NULL);
+#ifdef COMDB2_TEST
+REGISTER_TUNABLE("debug.poison_freed_schemas",
+                 "Poison the schemas freed by commit_schemas so that a stale reference to one (e.g. a BtCursor that "
+                 "outlived a schema change) crashes instead of reading recycled memory (Default: OFF)",
+                 TUNABLE_BOOLEAN, &gbl_debug_poison_freed_schemas, EXPERIMENTAL | INTERNAL, NULL, NULL, NULL, NULL);
+#endif
 REGISTER_TUNABLE("debug.autoanalyze", "debug autoanalyze operations",
                  TUNABLE_BOOLEAN, &gbl_debug_aa, NOARG, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("debug.thdpool_queue_only",
@@ -1376,6 +1380,12 @@ REGISTER_TUNABLE("debug.ix_addk_nomaster_skip", "Let this many key adds through 
                  TUNABLE_INTEGER, &gbl_debug_ix_addk_nomaster_skip, INTERNAL, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("debug.omit_blob_write", "Deliberately corrupt insertion randomly to debug db_verify", TUNABLE_BOOLEAN,
                  &gbl_debug_omit_blob_write, INTERNAL, NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("tolerate_missing_keys_on_delete",
+                 "Let a delete or update proceed when an index entry it wanted to remove is already gone, instead of "
+                 "failing the write.  Escape hatch for rows frozen by a damaged index; it leaves any key it could not "
+                 "address in place, so the index still needs rebuilding.  (Default: off)",
+                 TUNABLE_BOOLEAN, &gbl_tolerate_missing_keys_on_delete, EXPERIMENTAL | INTERNAL, NULL, NULL, NULL,
+                 NULL);
 REGISTER_TUNABLE("debug.pack_fail_size",
                  "Make bdb_pack() fail for records of at least this many bytes, as if the allocation had failed. "
                  "0 disables. (Default: 0)",
@@ -1783,6 +1793,31 @@ REGISTER_TUNABLE("client_heartbeat_ms",
                  "(Default: 100)",
                  TUNABLE_INTEGER, &gbl_client_heartbeat_ms,
                  EXPERIMENTAL | INTERNAL, NULL, NULL, NULL, NULL);
+
+REGISTER_TUNABLE("debug_sleep_in_cursor_move", "Sleep N ms on each cursor move (testing only).  (Default: 0)",
+                 TUNABLE_INTEGER, &gbl_debug_sleep_in_cursor_move, EXPERIMENTAL | INTERNAL, NULL, NULL, NULL, NULL);
+
+REGISTER_TUNABLE("pagelock_release_interval_ms",
+                 "Minimum interval between page-lock-only releases while a lock waiter persists.  (Default: 100ms)",
+                 TUNABLE_INTEGER, &gbl_pagelock_release_interval_ms, 0, NULL, NULL, NULL, NULL);
+
+REGISTER_TUNABLE("pagelock_release_max_wait_ms",
+                 "How long a lock waiter may stay parked before we fall back to a full lock release (letting a "
+                 "schema change proceed).  0 disables the fallback.  (Default: 60000ms)",
+                 TUNABLE_INTEGER, &gbl_pagelock_release_max_wait_ms, 0, NULL, NULL, NULL, NULL);
+
+REGISTER_TUNABLE("debug_pagelock_release_trace", "Trace page-lock release pacing decisions.  (Default: 0)",
+                 TUNABLE_BOOLEAN, &gbl_debug_pagelock_release_trace, EXPERIMENTAL | INTERNAL, NULL, NULL, NULL, NULL);
+
+REGISTER_TUNABLE("recover_deadlock_sync_dta",
+                 "Sync index/data cursors before lock release in recover_deadlock.  (Default: 1)", TUNABLE_BOOLEAN,
+                 &gbl_recover_deadlock_sync_dta, 0, NULL, NULL, NULL, NULL);
+
+REGISTER_TUNABLE("debug_recover_deadlock_skip_sync_dta",
+                 "Test only: with recover_deadlock_sync_dta on, still release non-SI locks but skip the "
+                 "index/data cursor sync, to reproduce the 'Dta lookup lost the race' bug.  (Default: 0)",
+                 TUNABLE_BOOLEAN, &gbl_debug_recover_deadlock_skip_sync_dta, EXPERIMENTAL | INTERNAL, NULL, NULL, NULL,
+                 NULL);
 
 REGISTER_TUNABLE("rep_release_wait_ms",
                  "Release sql-locks if rep-thd is blocked for this many ms."
@@ -2263,6 +2298,12 @@ REGISTER_TUNABLE("ufid_log", "Generate ufid logs.  (Default: on)", TUNABLE_BOOLE
 REGISTER_TUNABLE("utxnid_log", "Generate utxnid logs. (Default: on)", TUNABLE_BOOLEAN, &gbl_utxnid_log,
                  NOARG|READEARLY, NULL, NULL, NULL, NULL);
 
+REGISTER_TUNABLE("log_cksum_prev",
+                 "Chain each log record to the previous record's checksum, letting a replicant match on any "
+                 "record rather than only on a commit.  Off under legacy-defaults; disable during rolling "
+                 "upgrades from older binaries. (Default: on)",
+                 TUNABLE_BOOLEAN, &gbl_log_cksum_prev, NOARG | READEARLY, NULL, NULL, NULL, NULL);
+
 REGISTER_TUNABLE("ufid_add_on_collect", "Add to ufid-hash on collect.  (Default: off)", TUNABLE_BOOLEAN, 
                  &gbl_ufid_add_on_collect, EXPERIMENTAL | INTERNAL | READONLY, NULL, NULL, NULL, NULL);
 
@@ -2438,15 +2479,6 @@ REGISTER_TUNABLE("debug_create_master_entry", "Reproduce startup race in create_
                  TUNABLE_BOOLEAN, &gbl_debug_create_master_entry, EXPERIMENTAL | INTERNAL, 
                  NULL, NULL, NULL, NULL);
 
-REGISTER_TUNABLE("sockbplog",
-                 "Enable sending transactions over socket instead of net",
-                 TUNABLE_BOOLEAN, &gbl_sockbplog, READONLY | NOARG, NULL, NULL,
-                 NULL, NULL);
-REGISTER_TUNABLE("sockbplog_sockpool",
-                 "Enable sockpool when for sockbplog feature", TUNABLE_BOOLEAN,
-                 &gbl_sockbplog_sockpool, READONLY | NOARG, NULL, NULL, NULL,
-                 NULL);
-
 REGISTER_TUNABLE("replicant_retry_on_not_durable", "Replicant retries non-durable writes.  (Default: off)",
                  TUNABLE_BOOLEAN, &gbl_replicant_retry_on_not_durable, 0, NULL, NULL, NULL, NULL);
 
@@ -2553,6 +2585,12 @@ REGISTER_TUNABLE("authz_cache", "Enable per query caching of authorized tables. 
 
 REGISTER_TUNABLE("authorization_cache_ageout", "Max age of authorization cache (Default: 600 seconds)",
                  TUNABLE_INTEGER, &gbl_authorization_cache_ageout, 0, NULL, NULL, NULL, NULL);
+
+REGISTER_TUNABLE("principal_authz_cache_enabled",
+                 "Cache IAM authorization decisions by authenticated principal instead of raw identity, "
+                 "avoiding repeat IAM authorize calls across sessions for the same principal. Uses "
+                 "authorization_cache_ageout for expiry (Default: off)",
+                 TUNABLE_BOOLEAN, &gbl_principal_authz_cache_enabled, NOARG, NULL, NULL, NULL, NULL);
 
 REGISTER_TUNABLE("iam_usermetric_verbosity", "IAM user metric verbosity [Default: 0 (off)]", TUNABLE_INTEGER,
                  &gbl_iam_verbosity, 0, NULL, NULL, NULL, NULL);

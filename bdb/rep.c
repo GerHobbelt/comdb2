@@ -363,6 +363,11 @@ const uint8_t *pgcomp_snd_type_get(pgcomp_snd_t *p_snd, const uint8_t *p_buf,
     p_buf = buf_get(&(p_snd->id), sizeof(p_snd->id), p_buf, p_buf_end);
     p_buf = buf_get(&(p_snd->size), sizeof(p_snd->size), p_buf, p_buf_end);
 
+    /* The declared payload size comes from the network and must not exceed
+       what was actually received, or the caller reads past the buffer. */
+    if (p_snd->size > (uint32_t)(p_buf_end - p_buf))
+        return NULL;
+
     return p_buf;
 }
 
@@ -1363,7 +1368,13 @@ elect_again:
                         (!done) ? " (nop)" : "");
                 if (rc != 0) {
                     logmsg(LOGMSG_FATAL, "bdb_upgrade returned bad rcode %d\n", rc);
-                    exit(1);
+                    /*
+                     * A regular exit() races with atexit handlers installed by libraries.  A
+                     * normal exit waits for requests to drain first, and this invokes those atexit
+                     * handlers immediately while requests are in flight.  So just exit unconditionally
+                     * without atexit handlers.
+                     */
+                    _exit(1);
                 }
                 Pthread_mutex_lock(&(bdb_state->repinfo->elect_mutex));
                 bdb_state->repinfo->in_election = 0;
@@ -4143,7 +4154,7 @@ static int process_berkdb(bdb_state_type *bdb_state, char *host, DBT *control, D
                 /* why did upgrade fail?  lets exit */
                 logmsg(LOGMSG_FATAL, "upgrade failed rcode %d %d\n", rc,
                         bdb_state->repinfo->upgrade_allowed);
-                exit(1);
+                _exit(1);
             }
 
         } else {

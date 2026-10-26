@@ -26,8 +26,18 @@
 
 
 extern int gbl_partial_indexes;
+extern int gbl_tolerate_missing_keys_on_delete;
 static __thread void *defered_index_tbl = NULL;
 static __thread void *defered_index_tbl_cursor = NULL;
+
+static int tolerate_missing_key(struct ireq *iq, const char *who, int ixnum, int rc)
+{
+    if (rc != IX_NOTFND || !gbl_tolerate_missing_keys_on_delete)
+        return rc;
+    logmsg(LOGMSG_WARN, "%s: table '%s' ix %d key already missing, tolerating; index needs a rebuild\n", who,
+           iq->usedb ? iq->usedb->tablename : "???", ixnum);
+    return 0;
+}
 
 //
 // del needs to sort before adds because dels used to happen online
@@ -326,6 +336,56 @@ static inline void append_genid_to_key(dtikey_t *ditk, int ixkeylen)
     memcpy(&ditk->ixkey[ixkeylen], &ditk->genid, sizeof(ditk->genid));
 }
 
+int indexes_expressions_data(const struct dbtable *tbl, struct schema *sc, const char *inbuf, char *outbuf,
+                             blob_buffer_t *blobs, size_t maxblobs, const struct field *f,
+                             struct convert_failure *fail_reason, const char *tzname);
+
+/* The value of an autoincrement column is only assigned here on the master (see
+ * set_master_columns()).  The replicant that formed the index keys for this
+ * record therefore evaluated every index expression against a NULL placeholder
+ * instead of the real sequence value, so any expression referencing such a
+ * column produced the wrong key.
+ *
+ * Now that "od_dta" holds the completed record, re-evaluate the expression
+ * fields of the keys the replicant sent us.  Doing it here, before the keys are
+ * consumed (and before they are stashed away for delayed key adds), means every
+ * later create_key_from_ireq() caller sees a correct key without needing the
+ * blobs, which are not available in all of those places. */
+int fixup_ireq_index_expressions(struct ireq *iq, void *od_dta, blob_buffer_t *blobs, size_t maxblobs,
+                                 unsigned long long ins_keys)
+{
+    struct dbtable *db = iq->usedb;
+    struct schema *schema = get_schema(db, -1);
+
+    if (!iq->idxInsert || !db->ix_expr || !schema || !schema->has_nextseq)
+        return 0;
+
+    if (blobs == NULL)
+        maxblobs = 0;
+
+    for (int ixnum = 0; ixnum < db->nix; ixnum++) {
+        if (iq->idxInsert[ixnum] == NULL)
+            continue;
+        if (gbl_partial_indexes && db->ix_partial && !(ins_keys & (1ULL << ixnum)))
+            continue;
+
+        struct schema *idx_schema = get_schema(db, ixnum);
+        for (int nfield = 0; nfield < idx_schema->nmembers; nfield++) {
+            const struct field *idx_field = &idx_schema->member[nfield];
+            if (!idx_field->isExpr)
+                continue;
+            if (indexes_expressions_data(db, schema, od_dta, (char *)iq->idxInsert[ixnum], blobs, maxblobs, idx_field,
+                                         NULL, iq->tzname)) {
+                logmsg(LOGMSG_ERROR,
+                       "%s: table %s ix %d failed to evaluate expression "
+                       "\"%s\"\n",
+                       __func__, db->tablename, ixnum, idx_field->name);
+                return -1;
+            }
+        }
+    }
+    return 0;
+}
 
 #define REC_ERROR_LOG(fmt, ...) do {            \
     EVENTLOG_DEBUG (            \
@@ -753,6 +813,7 @@ int upd_record_indices(struct ireq *iq, void *trans, int *opfailcode,
                     reqmoref(iq, " RC %d", rc);
                 }
 
+                rc = tolerate_missing_key(iq, "upd_record_indices", ixnum, rc);
                 if (rc != 0) {
                     *opfailcode = OP_FAILED_INTERNAL + ERR_DEL_KEY;
                     *ixfailnum = ixnum;
@@ -800,6 +861,7 @@ int upd_record_indices(struct ireq *iq, void *trans, int *opfailcode,
                         reqmoref(iq, " RC %d", rc);
                     }
 
+                    rc = tolerate_missing_key(iq, "upd_record_indices", ixnum, rc);
                     if (rc != 0) {
                         *opfailcode = OP_FAILED_INTERNAL + ERR_DEL_KEY;
                         *ixfailnum = ixnum;
@@ -969,6 +1031,7 @@ int del_record_indices(struct ireq *iq, void *trans, int *opfailcode, int *ixfai
                 reqdumphex(iq, key, getkeysize(iq->usedb, ixnum));
                 reqmoref(iq, " RC %d", rc);
             }
+            rc = tolerate_missing_key(iq, "del_record_indices", ixnum, rc);
             if (rc != 0) {
                 if (rc == IX_NOTFND) {
                     reqerrstrhdr(iq, "Table '%s' ", iq->usedb->tablename);
@@ -1436,6 +1499,7 @@ int process_defered_table(struct ireq *iq, void *trans, int *blkpos, int *ixout,
                            getkeysize(ditk->usedb, ditk->ixnum));
                 reqmoref(iq, " RC %d", rc);
             }
+            rc = tolerate_missing_key(iq, "process_defered_table", ditk->ixnum, rc);
             if (rc != 0) {
                 if (rc == IX_NOTFND) {
                     reqerrstrhdr(iq, "Table '%s' ", ditk->usedb->tablename);
@@ -1459,6 +1523,7 @@ int process_defered_table(struct ireq *iq, void *trans, int *blkpos, int *ixout,
                 reqmoref(iq, " RC %d", rc);
             }
 
+            rc = tolerate_missing_key(iq, "process_defered_table", ditk->ixnum, rc);
             if (rc != 0) {
                 *errout = OP_FAILED_INTERNAL + ERR_DEL_KEY;
                 *ixout = ditk->ixnum;

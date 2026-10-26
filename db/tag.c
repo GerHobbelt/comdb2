@@ -29,7 +29,6 @@
 #include <flibc.h>
 #include <inttypes.h>
 #include <unistd.h>
-#include "osqluprec.h"
 
 #include <str0.h>
 #include <epochlib.h>
@@ -43,9 +42,9 @@
 #include "util.h"
 #include "tohex.h"
 #include <plhash_glue.h>
+#include "comdb2.h"
 #include "tag.h"
 #include "types.h"
-#include "comdb2.h"
 #include "block_internal.h"
 #include "prefault.h"
 
@@ -69,6 +68,7 @@ const int gbl_ondisk_ver_len = sizeof ".ONDISK.VER.255xx";
 
 int _dbg_tags = 0;
 int gbl_debug_alter_sequences_sleep = 0;
+int gbl_debug_poison_freed_schemas = 0;
 
 #define TAGLOCK_RW_LOCK
 #ifdef TAGLOCK_RW_LOCK
@@ -2580,9 +2580,6 @@ int vtag_to_ondisk(const dbtable *db, uint8_t *rec, int *len, uint8_t ver,
         goto done;
     }
 
-    if (gbl_num_record_upgrades > 0 && genid != 0)
-        offload_comm_send_upgrade_records(db, genid);
-
     if (BDB_ATTR_GET(thedb->bdb_attr, USE_VTAG_ONDISK_VERMAP))
         return vtag_to_ondisk_vermap(db, rec, len, ver);
 
@@ -3317,12 +3314,9 @@ int describe_update_columns(const struct ireq *iq, const struct schema *chk, int
     return 0;
 }
 
-int indexes_expressions_data(const struct dbtable *tbl, struct schema *sc,
-                             const char *inbuf, char *outbuf,
-                             blob_buffer_t *blobs, size_t maxblobs,
-                             struct field *f,
-                             struct convert_failure *fail_reason,
-                             const char *tzname);
+int indexes_expressions_data(const struct dbtable *tbl, struct schema *sc, const char *inbuf, char *outbuf,
+                             blob_buffer_t *blobs, size_t maxblobs, const struct field *f,
+                             struct convert_failure *fail_reason, const char *tzname);
 static int stag_to_stag_field(const struct dbtable *tbl, const char *inbuf,
                               char *outbuf, int flags,
                               struct convert_failure *fail_reason,
@@ -5302,6 +5296,7 @@ struct schema *clone_schema_index(struct schema *from, const char *tag,
             goto err;
         memcpy(sc->datacopy, from->datacopy, datacopy_nmembers * sizeof(int));
     }
+    sc->has_nextseq = from->has_nextseq;
     return sc;
 
 err:
@@ -5479,8 +5474,17 @@ void commit_schemas(const char *tblname)
         }
 
         /* free schemas themselves */
-        for (i = 0; i < count; i++)
+        for (i = 0; i < count; i++) {
+#ifdef COMDB2_TEST
+            /* Anything still pointing here is a bug (a BtCursor that cached
+             * db->schema and outlived a schema change, for example).  Poison
+             * the schema so such a reference fails loudly instead of reading
+             * plausible-looking recycled memory. */
+            if (gbl_debug_poison_freed_schemas)
+                memset(s[i], 0xff, sizeof(struct schema));
+#endif
             free(s[i]);
+        }
         free(s);
     }
 
@@ -6703,9 +6707,12 @@ int create_key_from_ireq(struct ireq *iq, int ixnum, int isDelete, char **tail,
     char *check_for_resolve_master;
     for (int nfield = 0; nfield < idx_schema->nmembers; nfield++) {
         const struct field *idx_field = &idx_schema->member[nfield];
-        // TODO: expression idx
+        /* Expression fields that reference an autoinc column have already been
+         * re-evaluated against the completed record by
+         * fixup_ireq_index_expressions(), so the key we were handed is good. */
         if (idx_field->isExpr)
             continue;
+
         if (idx_field->in_default_type != SERVER_SEQUENCE)
             continue;
 

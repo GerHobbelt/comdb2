@@ -94,6 +94,8 @@ extern int gbl_disttxn_handle_cache;
 extern int gbl_disttxn_handle_linger_time;
 extern int gbl_disttxn_async_messages;
 extern int gbl_debug_sleep_before_dispatch;
+extern int gbl_debug_sleep_in_sqlsession_rc;
+extern int gbl_debug_sleep_after_commitrc_timeout;
 extern int gbl_debug_exit_participant_after_prepare;
 extern int gbl_debug_exit_coordinator_before_commit;
 extern int gbl_debug_exit_coordinator_after_commit;
@@ -314,6 +316,12 @@ extern int gbl_create_default_user;
 extern int gbl_allow_neg_column_size;
 extern int gbl_client_heartbeat_ms;
 extern int gbl_rep_wait_release_ms;
+extern int gbl_debug_sleep_in_cursor_move;
+extern int gbl_recover_deadlock_sync_dta;
+extern int gbl_pagelock_release_interval_ms;
+extern int gbl_pagelock_release_max_wait_ms;
+extern int gbl_debug_pagelock_release_trace;
+extern int gbl_debug_recover_deadlock_skip_sync_dta;
 extern int gbl_rep_wait_core_ms;
 extern int gbl_random_get_curtran_failures;
 extern int gbl_txn_fop_noblock;
@@ -365,6 +373,7 @@ extern double gbl_query_plan_percentage;
 extern int gbl_ufid_log;
 extern int gbl_utxnid_log;
 extern int gbl_snapshot_isolation;
+extern int gbl_log_cksum_prev;
 extern int gbl_ufid_add_on_collect;
 extern int gbl_collect_before_locking;
 extern unsigned gbl_ddlk;
@@ -479,11 +488,13 @@ extern int gbl_stack_string_refs;
 extern int gbl_abort_on_dangling_stringrefs;
 extern int gbl_abort_on_stalled_exit;
 extern int gbl_debug_alter_sequences_sleep;
+extern int gbl_debug_poison_freed_schemas;
 extern int gbl_debug_omit_dta_write;
 extern int gbl_debug_omit_idx_write;
 extern int gbl_debug_ix_addk_nomaster;
 extern int gbl_debug_ix_addk_nomaster_skip;
 extern int gbl_debug_omit_blob_write;
+extern int gbl_tolerate_missing_keys_on_delete;
 extern int gbl_debug_pack_fail_size;
 extern int gbl_debug_skip_constraintscheck_on_insert;
 extern int gbl_debug_pb_connectmsg_dbname_check;
@@ -1024,17 +1035,6 @@ static int blobmem_sz_thresh_kb_update(void *context, void *value)
 {
     comdb2_tunable *tunable = (comdb2_tunable *)context;
     *(int *)tunable->var = 1024 * (*(int *)value);
-    return 0;
-}
-
-static int enable_upgrade_ahead_update(void *context, void *value)
-{
-    comdb2_tunable *tunable = (comdb2_tunable *)context;
-    if ((tunable->flags & EMPTY) != 0) {
-        *(int *)tunable->var = 32;
-    } else {
-        *(int *)tunable->var = *(int *)value;
-    }
     return 0;
 }
 

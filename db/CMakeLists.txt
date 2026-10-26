@@ -52,7 +52,6 @@ set(src
   osqlshadtbl.c
   osqlsqlthr.c
   osqlsqlnet.c
-  osqlsqlsocket.c
   phys_rep.c
   plugin_handler.c
   prefault.c
@@ -109,7 +108,6 @@ set(src
   dohsql.c
   dohast.c
   machclass.c
-  osqluprec.c
   macc_glue.c
   legacy.c
   ${PROJECT_BINARY_DIR}/protobuf/bpfunc.pb-c.c

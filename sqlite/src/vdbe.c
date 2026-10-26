@@ -2431,8 +2431,15 @@ case OP_Gt:               /* same as TK_GT, jump, in1, in3 */
 case OP_Ge: {             /* same as TK_GE, jump, in1, in3 */
   int res, res2;      /* Result of the comparison of pIn1 against pIn3 */
   char affinity;      /* Affinity to use for comparison */
+#if defined(SQLITE_BUILDING_FOR_COMDB2)
+  /* Mem.flags is 32 bits wide here; a u16 would drop MEM_Master and friends
+  ** when the original flags are restored further down. */
+  u32 flags1;         /* Copy of initial value of pIn1->flags */
+  u32 flags3;         /* Copy of initial value of pIn3->flags */
+#else /* defined(SQLITE_BUILDING_FOR_COMDB2) */
   u16 flags1;         /* Copy of initial value of pIn1->flags */
   u16 flags3;         /* Copy of initial value of pIn3->flags */
+#endif /* defined(SQLITE_BUILDING_FOR_COMDB2) */
 
   pIn1 = &aMem[pOp->p1];
   pIn3 = &aMem[pOp->p3];
@@ -5355,7 +5362,11 @@ case OP_SeekRowid: {        /* jump, in3 */
     ** the key value, but do not change the datatype of the register, as
     ** other parts of the perpared statement might be depending on the
     ** current datatype. */
+#if defined(SQLITE_BUILDING_FOR_COMDB2)
+    u32 origFlags = pIn3->flags;
+#else /* defined(SQLITE_BUILDING_FOR_COMDB2) */
     u16 origFlags = pIn3->flags;
+#endif /* defined(SQLITE_BUILDING_FOR_COMDB2) */
     int isNotInt;
     applyAffinity(pIn3, SQLITE_AFF_NUMERIC, encoding);
     isNotInt = (pIn3->flags & MEM_Int)==0;
@@ -6563,6 +6574,16 @@ case OP_IdxRowid: {           /* out2 */
       assert( pTabCur->eCurType==CURTYPE_BTREE );
       assert( pTabCur->uc.pCursor!=0 );
       assert( pTabCur->isTable );
+#ifdef SQLITE_ENABLE_CURSOR_HINTS
+      /* 0 when the pairing was deliberately not recorded (remote cursors --
+      ** see sqlite3BtreeCursorHint_TableCursor); otherwise it must be this
+      ** table cursor.  sqlite3BtreeCursorHintTblCsr() is only declared under
+      ** this same flag. */
+      assert(
+          sqlite3BtreeCursorHintTblCsr(pC->uc.pCursor)==0
+       || sqlite3BtreeCursorHintTblCsr(pC->uc.pCursor)==pTabCur->uc.pCursor
+      );
+#endif /* SQLITE_ENABLE_CURSOR_HINTS */
       pTabCur->nullRow = 0;
       pTabCur->movetoTarget = rowid;
       pTabCur->deferredMoveto = 1;
@@ -8661,25 +8682,42 @@ case OP_Init: {          /* jump */
 }
 
 #ifdef SQLITE_ENABLE_CURSOR_HINTS
-/* Opcode: CursorHint P1 * * P4 *
+/* Opcode: CursorHint P1 * P3 P4 *
 **
-** Provide a hint to cursor P1 that it only needs to return rows that
-** satisfy the Expr in P4.  TK_REGISTER terms in the P4 expression refer
-** to values currently held in registers.  TK_COLUMN terms in the P4
+** Provide a hint to cursor P1.
+**
+** If P4 is of type P4_EXPR, then the hint is that the cursor need only return
+** rows that satisfy the Expr in P4. TK_REGISTER terms in the P4 expression
+** refer to values currently held in registers.  TK_COLUMN terms in the P4
 ** expression refer to columns in the b-tree to which cursor P1 is pointing.
+** P3 is ignored in this case.
+**
+** Or, if P4 is P4_NOTUSED, then the hint is that cursor P1 is an index cursor
+** used to drive table cursor P3. In other words, that this VM may execute
+** OP_DeferredSeek instructions to lazily position P3 based on current
+** position of P1.
 */
 case OP_CursorHint: {
   VdbeCursor *pC;
 
   assert( pOp->p1>=0 && pOp->p1<p->nCursor );
-  assert( pOp->p4type==P4_EXPR );
   pC = p->apCsr[pOp->p1];
+
   if( pC ){
 #if !defined(SQLITE_BUILDING_FOR_COMDB2)
     assert( pC->eCurType==CURTYPE_BTREE );
 #endif /* !defined(SQLITE_BUILDING_FOR_COMDB2) */
-    sqlite3BtreeCursorHint(pC->uc.pCursor, BTREE_HINT_RANGE,
-                           pOp->p4.pExpr, aMem);
+    if( pOp->p4type==P4_EXPR ){
+      sqlite3BtreeCursorHint(pC->uc.pCursor, BTREE_HINT_RANGE,
+          pOp->p4.pExpr, aMem);
+    }else{
+      assert( pOp->p3>=0 && pOp->p3<p->nCursor );
+      if( p->apCsr[pOp->p3] ){
+        sqlite3BtreeCursorHint(
+            pC->uc.pCursor, BTREE_HINT_TABLECURSOR, p->apCsr[pOp->p3]->uc.pCursor
+        );
+      }
+    }
   }
   break;
 }

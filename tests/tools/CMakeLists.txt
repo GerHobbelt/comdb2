@@ -46,6 +46,7 @@ add_exe(cdb2api_stale_localcache cdb2api_stale_localcache.cpp)
 add_exe(cdb2api_read_intrans_results cdb2api_read_intrans_results.c)
 add_exe(cdb2api_rte cdb2api_rte.cpp)
 add_exe(cdb2api_setoptions cdb2api_setoptions.cpp)
+add_exe(cdb2api_sockpooltimeout cdb2api_sockpooltimeout.cpp)
 add_exe(cdb2api_sptrace cdb2api_sptrace.cpp)
 add_exe(cdb2api_stmt_return_types cdb2api_stmt_return_types.cpp)
 add_exe(cdb2api_string_escape cdb2api_string_escape.cpp)
@@ -109,6 +110,7 @@ add_exe(test_get_comdb2db_hosts test_get_comdb2db_hosts.c)
 add_exe(test_str_util test_str_util.c)
 add_exe(test_consistent_hash test_consistent_hash.c)
 add_exe(test_consistent_hash_bench test_consistent_hash_bench.c)
+add_exe(timepart-lookup-perf timepart-lookup-perf.c)
 add_exe(undrained_connection_test undrained_connection_test.c)
 add_exe(updater updater.c testutil.c)
 add_exe(utf8 utf8.c)
@@ -132,6 +134,13 @@ add_crc32c_library(crc32c_ubsan WITH_UBSAN)
 add_executable(crc32c_test crc32c_test.c)
 target_link_libraries(crc32c_test crc32c_ubsan)
 list(APPEND test-tools crc32c_test)
+
+# Tests that live outside this repo. Included before the link loop below so
+# the tools it adds pick up cdb2api and the common deps like any other one.
+set(COMDB2_EXTRA_TESTS ${EXTRA_TESTS} CACHE PATH "Path to additional tests")
+if (COMDB2_EXTRA_TESTS)
+  include(${COMDB2_EXTRA_TESTS}/CMakeLists.txt)
+endif()
 
 list(APPEND common-deps
   ${READLINE_LIBRARIES}
