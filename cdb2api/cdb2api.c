@@ -1754,8 +1754,7 @@ static int *cdb2_room_distance = NULL;
 static void read_comdb2db_cfg(cdb2_hndl_tp *hndl, COMDB2BUF *s, const char *comdb2db_name, const char *buf,
                               char comdb2db_hosts[][CDB2HOSTNAME_LEN], int *num_hosts, int *comdb2db_num,
                               const char *dbname, char db_hosts[][CDB2HOSTNAME_LEN], int *num_db_hosts, int *dbnum,
-                              int *dbname_found, int *comdb2db_found, int *stack_at_open, char shards[][DBNAME_LEN],
-                              int *num_shards)
+                              int *dbname_found, int *comdb2db_found, char shards[][DBNAME_LEN], int *num_shards)
 {
     char line[PATH_MAX > 2048 ? PATH_MAX : 2048] = {0};
     int line_no = 0;
@@ -2048,15 +2047,6 @@ static void read_comdb2db_cfg(cdb2_hndl_tp *hndl, COMDB2BUF *s, const char *comd
                     }
                     free(libs);
                 }
-            } else if (strcasecmp("stack_at_open", tok) == 0 && stack_at_open) {
-                tok = strtok_r(NULL, " :,", &last);
-                if (tok) {
-                    if (strncasecmp(tok, "true", 4) == 0) {
-                        *stack_at_open = 1;
-                    } else {
-                        *stack_at_open = 0;
-                    }
-                }
             } else if (!cdb2_get_dbinfo_set_from_env && (strcasecmp("get_dbinfo_v3", tok) == 0)) {
                 tok = strtok_r(NULL, " :,", &last);
                 if (tok) {
@@ -2272,19 +2262,18 @@ static int read_available_comdb2db_configs(cdb2_hndl_tp *hndl, char comdb2db_hos
         *num_db_hosts = 0;
     if (num_shards)
         *num_shards = 0;
-    int *send_stack = hndl ? (&hndl->send_stack) : NULL;
 
 #ifdef CDB2API_TEST
     if (cdb2cfg_override_all_config_paths) {
         if ((s = cdb2_cdb2buf_openread(cdb2dbconfig_singleconfig)) != NULL) {
             read_comdb2db_cfg(NULL, s, comdb2db_name, NULL, comdb2db_hosts, num_hosts, comdb2db_num, dbname, db_hosts,
-                              num_db_hosts, dbnum, &dbname_found, &comdb2db_found, send_stack, shards, num_shards);
+                              num_db_hosts, dbnum, &dbname_found, &comdb2db_found, shards, num_shards);
             cdb2buf_close(s);
         }
 
         if ((s = cdb2_cdb2buf_openread(cdb2dbconfig_singleconfig)) != NULL) {
             read_comdb2db_cfg(hndl, s, comdb2db_name, NULL, comdb2db_hosts, num_hosts, comdb2db_num, dbname, db_hosts,
-                              num_db_hosts, dbnum, &dbname_found, &comdb2db_found, send_stack, shards, num_shards);
+                              num_db_hosts, dbnum, &dbname_found, &comdb2db_found, shards, num_shards);
             cdb2buf_close(s);
         }
 
@@ -2299,7 +2288,7 @@ static int read_available_comdb2db_configs(cdb2_hndl_tp *hndl, char comdb2db_hos
 #ifdef CDB2API_TEST
         if ((s = cdb2_cdb2buf_openread(cdb2api_test_comdb2db_cfg)) != NULL) {
             read_comdb2db_cfg(NULL, s, comdb2db_name, NULL, comdb2db_hosts, num_hosts, comdb2db_num, dbname, db_hosts,
-                              num_db_hosts, dbnum, &dbname_found, &comdb2db_found, send_stack, shards, num_shards);
+                              num_db_hosts, dbnum, &dbname_found, &comdb2db_found, shards, num_shards);
             cdb2buf_close(s);
             fallback_on_bb_bin = 0;
         } else
@@ -2307,13 +2296,12 @@ static int read_available_comdb2db_configs(cdb2_hndl_tp *hndl, char comdb2db_hos
 
             if (CDB2DBCONFIG_BUF != NULL) {
                 read_comdb2db_cfg(NULL, NULL, comdb2db_name, CDB2DBCONFIG_BUF, comdb2db_hosts, num_hosts, comdb2db_num,
-                                  dbname, db_hosts, num_db_hosts, dbnum, &dbname_found, &comdb2db_found, send_stack,
-                                  shards, num_shards);
+                                  dbname, db_hosts, num_db_hosts, dbnum, &dbname_found, &comdb2db_found, shards,
+                                  num_shards);
                 fallback_on_bb_bin = 0;
             } else if (*CDB2DBCONFIG_NOBBENV != '\0' && (s = cdb2_cdb2buf_openread(CDB2DBCONFIG_NOBBENV)) != NULL) {
                 read_comdb2db_cfg(NULL, s, comdb2db_name, NULL, comdb2db_hosts, num_hosts, comdb2db_num, dbname,
-                                  db_hosts, num_db_hosts, dbnum, &dbname_found, &comdb2db_found, send_stack, shards,
-                                  num_shards);
+                                  db_hosts, num_db_hosts, dbnum, &dbname_found, &comdb2db_found, shards, num_shards);
                 cdb2buf_close(s);
                 fallback_on_bb_bin = 0;
             }
@@ -2326,8 +2314,7 @@ static int read_available_comdb2db_configs(cdb2_hndl_tp *hndl, char comdb2db_hos
         if (fallback_on_bb_bin) {
             if ((s = cdb2_cdb2buf_openread(CDB2DBCONFIG_TEMP_BB_BIN)) != NULL) {
                 read_comdb2db_cfg(NULL, s, comdb2db_name, NULL, comdb2db_hosts, num_hosts, comdb2db_num, dbname,
-                                  db_hosts, num_db_hosts, dbnum, &dbname_found, &comdb2db_found, send_stack, shards,
-                                  num_shards);
+                                  db_hosts, num_db_hosts, dbnum, &dbname_found, &comdb2db_found, shards, num_shards);
                 cdb2buf_close(s);
             }
         }
@@ -2335,7 +2322,7 @@ static int read_available_comdb2db_configs(cdb2_hndl_tp *hndl, char comdb2db_hos
 #ifdef CDB2API_TEST
         if ((s = cdb2_cdb2buf_openread(cdb2api_test_dbname_cfg)) != NULL) {
             read_comdb2db_cfg(hndl, s, comdb2db_name, NULL, comdb2db_hosts, num_hosts, comdb2db_num, dbname, db_hosts,
-                              num_db_hosts, dbnum, &dbname_found, &comdb2db_found, send_stack, shards, num_shards);
+                              num_db_hosts, dbnum, &dbname_found, &comdb2db_found, shards, num_shards);
             cdb2buf_close(s);
         } else
 #endif /* CDB2API_TEST */
@@ -2343,14 +2330,12 @@ static int read_available_comdb2db_configs(cdb2_hndl_tp *hndl, char comdb2db_hos
             if (get_config_file(dbname, filename, sizeof(filename), 0) == 0 &&
                 (s = cdb2_cdb2buf_openread(filename)) != NULL) {
                 read_comdb2db_cfg(hndl, s, comdb2db_name, NULL, comdb2db_hosts, num_hosts, comdb2db_num, dbname,
-                                  db_hosts, num_db_hosts, dbnum, &dbname_found, &comdb2db_found, send_stack, shards,
-                                  num_shards);
+                                  db_hosts, num_db_hosts, dbnum, &dbname_found, &comdb2db_found, shards, num_shards);
                 cdb2buf_close(s);
             } else if (get_config_file(dbname, filename, sizeof(filename), 1) == 0 &&
                        (s = cdb2_cdb2buf_openread(filename)) != NULL) {
                 read_comdb2db_cfg(hndl, s, comdb2db_name, NULL, comdb2db_hosts, num_hosts, comdb2db_num, dbname,
-                                  db_hosts, num_db_hosts, dbnum, &dbname_found, &comdb2db_found, send_stack, shards,
-                                  num_shards);
+                                  db_hosts, num_db_hosts, dbnum, &dbname_found, &comdb2db_found, shards, num_shards);
                 cdb2buf_close(s);
             }
 
@@ -2358,8 +2343,7 @@ static int read_available_comdb2db_configs(cdb2_hndl_tp *hndl, char comdb2db_hos
         if (CDB2DBCONFIG_ADDL_PATH[0] != '\0') {
             if ((s = cdb2_cdb2buf_openread(CDB2DBCONFIG_ADDL_PATH)) != NULL) {
                 read_comdb2db_cfg(hndl, s, comdb2db_name, NULL, comdb2db_hosts, num_hosts, comdb2db_num, dbname,
-                                  db_hosts, num_db_hosts, dbnum, &dbname_found, &comdb2db_found, send_stack, shards,
-                                  num_shards);
+                                  db_hosts, num_db_hosts, dbnum, &dbname_found, &comdb2db_found, shards, num_shards);
                 cdb2buf_close(s);
             }
             CDB2DBCONFIG_ADDL_PATH[0] = '\0';
@@ -2715,6 +2699,25 @@ static void sockpool_close_all(void)
     for ((v) = TAILQ_FIRST(head); (v) && ((tmp) = TAILQ_NEXT((v), field), 1); (v) = (tmp))
 #endif
 
+/* Available in server builds (for diagnostics) and test builds (for unit tests) */
+#if defined(CDB2API_SERVER) || defined(CDB2API_TEST)
+int get_num_cached_connections_for(const char *dbname)
+{
+    char *typestr = alloca(strlen(dbname) + 3);
+    snprintf(typestr, strlen(dbname) + 3, "/%s/", dbname);
+    struct local_cached_connection *cc;
+    int nconn = 0;
+    pthread_mutex_lock(&local_connection_cache_lock);
+    TAILQ_FOREACH(cc, &local_connection_cache, local_cache_lnk)
+    {
+        if (strstr(cc->typestr, typestr))
+            nconn++;
+    }
+    pthread_mutex_unlock(&local_connection_cache_lock);
+    return nconn;
+}
+#endif
+
 #ifdef CDB2API_TEST
 
 void dump_cached_connections(void)
@@ -2739,24 +2742,10 @@ void dump_cached_connections(void)
     printf("hits %d missed %d evicts %d\n", num_cache_hits, num_cache_misses, num_cache_lru_evicts);
 }
 
-int get_num_cached_connections_for(const char *dbname)
-{
-    char typestr[20];
-    sprintf(typestr, "/%s/", dbname);
-    struct local_cached_connection *cc;
-    int nconn = 0;
-    TAILQ_FOREACH(cc, &local_connection_cache, local_cache_lnk)
-    {
-        if (strstr(cc->typestr, typestr))
-            nconn++;
-    }
-    return nconn;
-}
-
 int get_cached_connection_index(const char *dbname)
 {
-    char typestr[20];
-    sprintf(typestr, "/%s/", dbname);
+    char *typestr = alloca(strlen(dbname) + 3);
+    snprintf(typestr, strlen(dbname) + 3, "/%s/", dbname);
     struct local_cached_connection *cc;
     int nconn = 0;
     TAILQ_FOREACH(cc, &local_connection_cache, local_cache_lnk)
@@ -3043,6 +3032,10 @@ static int local_connection_cache_put_sbuf(const cdb2_hndl_tp *hndl, const char 
 
 static int local_connection_cache_put(const cdb2_hndl_tp *hndl, const char *typestr, COMDB2BUF *sb)
 {
+#ifdef CDB2API_SERVER
+    if (hndl->flags & CDB2_DISABLE_LOCAL_CACHE)
+        return 0;
+#endif
     if (local_connection_cache_use_sbuf)
         return local_connection_cache_put_sbuf(hndl, typestr, sb);
     return local_connection_cache_put_fd(hndl, typestr, sb);
@@ -4624,8 +4617,6 @@ static int cdb2_send_query(cdb2_hndl_tp *hndl, cdb2_hndl_tp *event_hndl, COMDB2B
         cinfo.argv0 = _ARGV0;
         cinfo.api_driver_name = api_driver_name;
         cinfo.api_driver_version = api_driver_version;
-        if (hndl && hndl->send_stack)
-            cinfo.stack = hndl->stack;
         sqlquery.client_info = &cinfo;
         if (hndl)
             hndl->sent_client_info = 1;
@@ -4670,7 +4661,7 @@ static int cdb2_send_query(cdb2_hndl_tp *hndl, cdb2_hndl_tp *event_hndl, COMDB2B
         if (cdb2_non_threaded_identity)
             flags |= CDB2_NON_THREADED_IDENTITY;
         id_blob = identity_cb->getIdentity(hndl, flags);
-        if (id_blob->data.data) {
+        if (id_blob && id_blob->data.data) {
             sqlquery.identity = id_blob;
         }
     }
@@ -4802,7 +4793,7 @@ static int cdb2_send_query(cdb2_hndl_tp *hndl, cdb2_hndl_tp *event_hndl, COMDB2B
         int64_t end_us = end.tv_sec * 1000000 + end.tv_usec;
         int64_t start_us = start.tv_sec * 1000000 + start.tv_usec;
         int64_t elapsed_us = end_us - start_us;
-        if (!is_begin && !hndl->is_read && hndl->in_trans && hndl->socket_timeout &&
+        if (!is_begin && hndl && !hndl->is_read && hndl->in_trans && hndl->socket_timeout &&
             elapsed_us >= (hndl->socket_timeout * 1000)) {
             rc = wait_for_write(sb, hndl, event_hndl);
         }
@@ -6041,7 +6032,12 @@ static void free_raw_response(cdb2_hndl_tp *hndl)
     // contains both the "header" and the row data.  So the first response is
     // also the last response and we only need to free one.
     if (hndl->is_tagged && hndl->firstresponse && hndl->firstresponse == hndl->lastresponse) {
-        cdb2__sqlresponse__free_unpacked(hndl->firstresponse, NULL);
+        free(hndl->firstresponse->value[0]->value.data);
+        free(hndl->firstresponse->value[0]);
+        free(hndl->firstresponse->value[1]->value.data);
+        free(hndl->firstresponse->value[1]);
+        free(hndl->firstresponse->value);
+        free(hndl->firstresponse);
         hndl->firstresponse = hndl->lastresponse = NULL;
     }
 }
@@ -6404,7 +6400,7 @@ read_record:
 
             /* Decrement retry counter: It is not a real retry. */
             --retries_done;
-            /* Resend client info (argv0, cheapstack and etc.)
+            /* Resend client info (argv0, etc.)
                over the SSL connection. */
             hndl->sent_client_info = 0;
             GOTO_RETRY_QUERIES();
@@ -6443,6 +6439,40 @@ read_record:
             free(hndl->first_buf);
             hndl->first_buf = NULL;
             GOTO_RETRY_QUERIES();
+        } else if (type == RESPONSE_HEADER__SQL_RESPONSE_RAW) {
+            if (!hndl->is_tagged) {
+                /* We don't expect a raw response unless it was a tagged request, so something
+                 * is wrong and we should return an error instead of continuing. */
+                sprintf(hndl->errstr, "%s: Unexpected raw response\n", __func__);
+                return -1;
+            }
+            // TODO: one buffer?
+            free_raw_response(hndl);
+            hndl->firstresponse = calloc(1, sizeof(CDB2SQLRESPONSE));
+            cdb2__sqlresponse__init(hndl->firstresponse);
+            hndl->firstresponse->response_type = RESPONSE_TYPE__LAST_ROW;
+            hndl->first_record_read = 1;
+            hndl->firstresponse->n_value = 2;
+            hndl->firstresponse->value = malloc(2 * sizeof(CDB2SQLRESPONSE__Column *));
+            hndl->firstresponse->value[0] = malloc(sizeof(CDB2SQLRESPONSE__Column));
+            hndl->firstresponse->value[1] = malloc(sizeof(CDB2SQLRESPONSE__Column));
+            hndl->firstresponse->value[0]->has_type = 1;
+            hndl->firstresponse->value[0]->type = CDB2__COLUMN_TYPE__INTEGER;
+            hndl->firstresponse->value[1]->has_type = 1;
+            hndl->firstresponse->value[1]->type = CDB2__COLUMN_TYPE__BLOB;
+            hndl->firstresponse->value[0]->has_isnull = 1;
+            hndl->firstresponse->value[1]->has_isnull = 1;
+            hndl->firstresponse->value[0]->isnull = 0;
+            hndl->firstresponse->value[1]->isnull = 0;
+            hndl->firstresponse->value[0]->value.data = malloc(sizeof(int));
+            hndl->firstresponse->value[1]->value.data = malloc(len - sizeof(int));
+            hndl->firstresponse->value[0]->value.len = sizeof(int);
+            hndl->firstresponse->value[1]->value.len = len - sizeof(int);
+            memcpy(hndl->firstresponse->value[0]->value.data, hndl->first_buf, sizeof(int));
+            memcpy(hndl->firstresponse->value[1]->value.data, (char *)(hndl->first_buf) + sizeof(int),
+                   len - sizeof(int));
+            hndl->lastresponse = hndl->firstresponse;
+            return 0;
         }
 
         /* We used to cache a session immediately after a handshake.
@@ -7083,13 +7113,7 @@ static void cdb2_bind_param_helper(cdb2_hndl_tp *hndl, int type, const void *var
         bindval->value.len = 0;
         bindval->has_isnull = 1;
         bindval->isnull = 1;
-    } else if (type == CDB2_CSTRING && length == 0) {
-        /* R6 and old R7 ignore isnull for cstring and treat a 0-length string
-           as NULL. So we send 1 dummy byte here to be backward compatible with
-           an old backend. */
-        bindval->value.data = (unsigned char *)"";
-        bindval->value.len = 1;
-    } else if (type == CDB2_BLOB && length == 0) {
+    } else if ((type == CDB2_BLOB || type == CDB2_CSTRING) && length == 0) {
         bindval->value.data = (unsigned char *)"";
         bindval->value.len = 0;
         bindval->has_isnull = 1;
@@ -8853,8 +8877,6 @@ static int cdb2_add_ssl_session(cdb2_hndl_tp *hndl)
     return 0;
 }
 
-int comdb2_cheapstack_char_array(char *str, int maxln);
-
 int cdb2_open(cdb2_hndl_tp **handle, const char *dbname, const char *type,
               int flags)
 {
@@ -8874,7 +8896,6 @@ int cdb2_open(cdb2_hndl_tp **handle, const char *dbname, const char *type,
     hndl->flags = flags;
     hndl->dbnum = 1;
     hndl->connected_host = -1;
-    hndl->send_stack = 0;
     hndl->read_intrans_results = 1;
     hndl->is_admin = (flags & CDB2_ADMIN);
     hndl->is_tagged = (flags & CDB2_SET_TAGGED);
@@ -9055,9 +9076,6 @@ int cdb2_open(cdb2_hndl_tp **handle, const char *dbname, const char *type,
             }
         }
     }
-
-    if (hndl->send_stack)
-        comdb2_cheapstack_char_array(hndl->stack, MAX_STACK);
 
     if (rc == 0) {
         rc = refresh_gbl_events_on_hndl(hndl);

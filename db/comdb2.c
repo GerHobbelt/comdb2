@@ -543,6 +543,7 @@ int gbl_support_sock_luxref = 1;
 int gbl_allow_user_schema;
 int gbl_disable_legacy_queues = 1;
 int64_t gbl_legacy_requests = 0;
+int64_t gbl_legacy_requests_all = 0; /* includes all auxiliary request types */
 
 struct quantize *q_min;
 struct quantize *q_hour;
@@ -3823,17 +3824,6 @@ static int init(int argc, char **argv)
     Pthread_key_create(&query_info_key, NULL);
     Pthread_key_create(&DBG_FREE_CURSOR, free);
 
-    if (gbl_import_mode) {
-        gbl_exit = 1;
-        gbl_fullrecovery = 1;
-
-        rc = bulk_import_tmpdb_pull_foreign_dbfiles(gbl_import_src);
-        if (rc != 0) {
-            logmsg(LOGMSG_FATAL, "[IMPORT] %s: Failed to copy files from source db\n", __func__);
-            exit(rc);
-        }
-    }
-
     if (lrlname == NULL) {
         char *lrlenv = getenv("COMDB2_CONFIG");
         if (lrlenv)
@@ -3915,6 +3905,17 @@ static int init(int argc, char **argv)
     thedb = newdbenv(dbname, lrlname);
     if (thedb == 0)
         return -1;
+
+    if (gbl_import_mode) {
+        gbl_exit = 1;
+        gbl_fullrecovery = 1;
+
+        rc = bulk_import_tmpdb_pull_foreign_dbfiles(gbl_import_src);
+        if (rc != 0) {
+            logmsg(LOGMSG_FATAL, "[IMPORT] %s: Failed to copy files from source db\n", __func__);
+            exit(rc);
+        }
+    }
 
     if (gbl_create_mode && gbl_archive_on_init) { 
         rc = archive_old_files(thedb->basedir);

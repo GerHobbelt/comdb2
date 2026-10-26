@@ -45,8 +45,11 @@ extern int gbl_lightweight_rename;
 extern int gbl_transactional_drop_plus_rename;
 extern int gbl_gen_shard_verbose;
 extern int gbl_sc_protobuf;
+extern int gbl_retro_tpt_start;
 int gbl_view_feature = 1;
 int gbl_disable_sql_table_replacement = 0;
+extern int gbl_enable_bulk_import;
+extern int gbl_enable_bulk_import_different_tables;
 
 extern int sqlite3GetToken(const unsigned char *z, int *tokenType);
 extern int sqlite3ParserFallback(int iToken);
@@ -1775,6 +1778,11 @@ void comdb2Replace(Parse* pParse, Token *nm, Token *nm2, Token *nm3)
         return;
     }
 
+    if (!gbl_enable_bulk_import) {
+        setError(pParse, SQLITE_MISUSE, "bulk import is not enabled");
+        return;
+    }
+
     if (!gbl_sc_protobuf) {
         setError(pParse, SQLITE_MISUSE,
             "sc_protobuf lrl option required for sql table replacement");
@@ -1797,6 +1805,12 @@ void comdb2Replace(Parse* pParse, Token *nm, Token *nm2, Token *nm3)
     }
 
     if (create_string_from_token(v, pParse, &src_tablename, nm3)) {
+        goto err;
+    }
+
+    if (strcmp(src_tablename, dst_tablename) != 0 && !gbl_enable_bulk_import_different_tables) {
+        setError(pParse, SQLITE_MISUSE,
+            "import across different table names not enabled");
         goto err;
     }
 
@@ -7892,6 +7906,18 @@ void comdb2CreateTimePartition(Parse* pParse, Token* period, Token* retention,
                                      (int64_t*)&partition->u.tpt.start)) {
         free_ddl_context(pParse);
     }
+
+    /* if retroactively partitioning, make sure the start is one day in the future */
+    if (retro) {
+        time_t crtTime = time(NULL);
+        int startTime = partition->u.tpt.start;
+        if (gbl_retro_tpt_start > 0) {
+            if (crtTime >= (startTime - 3600 * gbl_retro_tpt_start)) {
+                setError(pParse, SQLITE_ABORT, "Bad start argument, please check partition_retroactively_start tunable");
+                return;
+            }
+        }
+    }
 }
 
 /**
@@ -8032,7 +8058,7 @@ void comdb2SaveMergeTable(Parse *pParse, Token *name, Token *database, int alter
 
     if (chkAndCopyTableTokens(pParse, partition->u.mergetable.tablename, name, database,
                               ERROR_ON_TBL_NOT_FOUND, 1, NULL, &partition_first_shardname, /* check_for_illegal_chars */ 0)) {
-        return;                             
+        return;
     }
 
     if (partition_first_shardname) {

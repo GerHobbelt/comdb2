@@ -1052,42 +1052,6 @@ extern const uint8_t *osqlcomm_scl_get_key(struct sc_list *scl,
         const uint8_t *p_buf, const uint8_t *p_buf_end);
 extern const uint8_t *osqlcomm_scl_get(struct sc_list *scl,
         const uint8_t *p_buf, const uint8_t *p_buf_end);
-extern int osql_delete_sc_list(uuid_t uuid, tran_type *trans);
-
-/**
- * Receive an array of serialized sclists and removes them
- *
- */
-int resume_sc_multiddl_scabort(void **keys, int keylen, int num)
-{
-    sc_list_t scl = {0};
-    uint8_t *p_buf_key, *p_buf_key_end;
-    int i;
-
-    for (i = 0; i < num; i++) {
-        p_buf_key = keys[i];
-        p_buf_key_end = p_buf_key + keylen;
-        if (!osqlcomm_scl_get_key(&scl, p_buf_key, p_buf_key_end)) {
-            logmsg(LOGMSG_ERROR, "%s: failed to read key\n", __func__);
-            continue;
-        }
-
-        if (scl.version != SESS_SC_LIST_VER) {
-            logmsg(LOGMSG_ERROR,
-                   "%s found incompatible sc list version %d expected %d\n",
-                   __func__, scl.version, SESS_SC_LIST_VER);
-        }
-        uuidstr_t us;
-        comdb2uuidstr(scl.uuid, us);
-        int rc = osql_delete_sc_list(scl.uuid, NULL);
-        if (rc) {
-            logmsg(LOGMSG_ERROR, "Failed to delete sc list uuid %s\n", us);
-        } else {
-            logmsg(LOGMSG_ERROR, "Aborted sc list uuid %s\n", us);
-        }
-    }
-    return 0;
-}
 
 extern int resume_sc_multiddl_txn(sc_list_t *scl);
 
@@ -1108,6 +1072,10 @@ int resume_sc_multiddl(int scabort)
     int bdberr = 0;
     uint8_t *p_buf, *p_buf_end, *p_buf_key, *p_buf_key_end;
 
+    if (scabort) {
+        return bdb_llmeta_rem_all_sc_lists(NULL);
+    }
+
     rc = bdb_llmeta_get_all_sc_lists(NULL, &dtas, &dtalens, &keys, &keylen,
                                      &num, &bdberr);
     if (rc) {
@@ -1115,11 +1083,6 @@ int resume_sc_multiddl(int scabort)
                "Failed to retrieve pending schema changes rc %d bdberr %d\n",
                rc, bdberr);
         return -1;
-    }
-
-    if (scabort) {
-        rc = resume_sc_multiddl_scabort(keys, keylen, num);
-        goto freetime;
     }
 
     for (i = 0; i < num; i++) {
@@ -1138,6 +1101,8 @@ int resume_sc_multiddl(int scabort)
         }
 
         rc = resume_sc_multiddl_txn(&scl);
+        if (rc)
+            logmsg(LOGMSG_ERROR, "%s failed to resume scl %d\n", __func__, rc);
 
         free(scl.offsets);
         free(scl.ser_scs);
@@ -1382,13 +1347,15 @@ int resume_schema_change(void)
 /****************** Table functions ***********************************/
 /****************** Functions down here will likely be moved elsewhere *****/
 
-/* this assumes threads are not active in db */
-int open_temp_db_resume(struct ireq *iq, struct dbtable *db, char *prefix, int resume,
-                        int temp, tran_type *tran)
+int open_temp_newdb_resume(struct ireq *iq, struct dbtable *db, int resume)
 {
     char *tmpname;
     int bdberr;
     int nbytes;
+    char prefix[32];
+    int rc;
+
+    bdb_get_new_prefix(prefix, sizeof(prefix), &bdberr);
 
     nbytes = snprintf(NULL, 0, "%s%s", prefix, db->tablename);
     if (nbytes <= 0) nbytes = 2;
@@ -1396,28 +1363,34 @@ int open_temp_db_resume(struct ireq *iq, struct dbtable *db, char *prefix, int r
     tmpname = malloc(nbytes);
     snprintf(tmpname, nbytes, "%s%s", prefix, db->tablename);
 
+    rc = open_temp_db_resume(iq, db, tmpname, resume);
+
+    free(tmpname);
+
+    return rc;
+}
+
+int open_temp_db_resume(struct ireq *iq, struct dbtable *db, char *tablename, int resume)
+{
+    int bdberr;
+
     db->handle = NULL;
 
     /* open existing temp db if it's there (ie we're resuming after a master
      * switch) */
     if (resume) {
-        db->handle = bdb_open_more(
-            tmpname, db->dbenv->basedir, db->lrl, db->nix,
-            (short *)db->ix_keylen, db->ix_dupes, db->ix_recnums,
-            db->ix_datacopy, db->ix_datacopylen, db->ix_collattr, db->ix_nullsallowed,
-            db->numblobs + 1, /* one main record + the blobs blobs */
-            db->dbenv->bdb_env, &bdberr);
+        db->handle = bdb_open_more(tablename, db->dbenv->basedir, db->lrl, db->nix, (short *)db->ix_keylen,
+                                   db->ix_dupes, db->ix_recnums, db->ix_datacopy, db->ix_datacopylen, db->ix_collattr,
+                                   db->ix_nullsallowed, db->numblobs + 1, /* one main record + the blobs blobs */
+                                   db->dbenv->bdb_env, &bdberr);
 
         if (db->handle)
             logmsg(LOGMSG_INFO,
                    "Found existing tempdb: %s, attempting to resume an in "
                    "progress schema change\n",
-                   tmpname);
+                   tablename);
         else {
-            logmsg(LOGMSG_ERROR,
-                   "Didn't find existing tempdb: %s, aborting schema change\n",
-                   tmpname);
-            free(tmpname);
+            logmsg(LOGMSG_ERROR, "Didn't find existing tempdb: %s, aborting schema change\n", tablename);
             return -1;
         }
     }
@@ -1425,49 +1398,38 @@ int open_temp_db_resume(struct ireq *iq, struct dbtable *db, char *prefix, int r
     if (!db->handle) /* did not/could not open existing one, creating new one */
     {
         int rc;
-        tran_type * tmp_tran = tran;
+        tran_type *tran = NULL;
     retry:
-        if (!tmp_tran) {
-            rc = trans_start(iq, NULL, &tmp_tran);
-            if (rc)
-                return -1;
-        }
+        rc = trans_start(iq, NULL, &tran);
+        if (rc)
+            return -1;
 
-        db->handle = bdb_create_tran(
-            tmpname, db->dbenv->basedir, db->lrl, db->nix,
-            (short *)db->ix_keylen, db->ix_dupes, db->ix_recnums,
-            db->ix_datacopy, db->ix_datacopylen, db->ix_collattr, db->ix_nullsallowed,
-            db->numblobs + 1, /* one main record + the blobs blobs */
-            db->dbenv->bdb_env, temp, &bdberr, tmp_tran);
+        db->handle = bdb_create_tran(tablename, db->dbenv->basedir, db->lrl, db->nix, (short *)db->ix_keylen,
+                                     db->ix_dupes, db->ix_recnums, db->ix_datacopy, db->ix_datacopylen, db->ix_collattr,
+                                     db->ix_nullsallowed, db->numblobs + 1, /* one main record + the blobs blobs */
+                                     db->dbenv->bdb_env, 0, &bdberr, tran);
         if (db->handle == NULL) {
-            if (tmp_tran != tran) {
-                trans_abort(iq, tmp_tran);
-                tmp_tran = NULL;
-                if (bdberr == BDBERR_DEADLOCK) {
-                    logmsg(LOGMSG_WARN, "%s: retrying on BDBERR_DEADLOCK\n", __func__);
-                    goto retry;
-                }
+            trans_abort(iq, tran);
+            tran = NULL;
+            if (bdberr == BDBERR_DEADLOCK) {
+                logmsg(LOGMSG_WARN, "%s: retrying on BDBERR_DEADLOCK\n", __func__);
+                goto retry;
             }
 
-            logmsg(LOGMSG_ERROR, "%s: failed to open %s, rcode %d\n", __func__,
-                   tmpname, bdberr);
+            logmsg(LOGMSG_ERROR, "%s: failed to open %s, rcode %d\n", __func__, tablename, bdberr);
 
-            free(tmpname);
             return bdberr;
         }
 
-        if (tmp_tran != tran) {
-            rc = trans_commit_nowait(iq, tmp_tran, gbl_myhostname);
-            if (rc)
-                return -1;
-        }
+        rc = trans_commit_nowait(iq, tran, gbl_myhostname);
+        if (rc)
+            return -1;
     }
 
     /* clone the blobstripe genid.  this will definately be needed in the
      * future when we don't change genids on schema change, but right now
      * isn't really needed. */
     bdb_set_blobstripe_genid(db->handle, db->blobstripe_genid);
-    free(tmpname);
     return 0;
 }
 

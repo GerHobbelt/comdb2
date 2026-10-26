@@ -933,11 +933,15 @@ static int dbconsumer_next(Lua L)
     struct sqlclntstate *clnt = sp->clnt;
     if (!clnt->intrans) {
         /* First write done by this txn */
+        rc = start_new_transaction(clnt);
+        if (rc) {
+            luaL_error(L, "%s: start_new_transaction intrans:%d rc:%d\n",
+                       __func__, clnt->intrans, rc);
+        }
         rc = osql_sock_start_no_reorder(clnt, OSQL_SOCK_REQ, 0, 0);
         if (rc) {
             luaL_error(L, "%s osql_sock_start rc:%d", __func__, rc);
         }
-        clnt->intrans = 1;
     }
     Q4SP(qname, q->info.spname);
     ++clnt->osql_max_trans;
@@ -6085,6 +6089,12 @@ static inline int ascii2num(int a)
     return isdigit(a) ? a - '0' : isalpha(a) ? 0x0a + a - 'a' : 0xff;
 }
 
+static void warn_deprecated_quoted_param(void) {
+    logmsg(LOGMSG_WARN,
+           "Warning: passing bind parameters inside quotes is "
+           "deprecated. Use exec procedure proc(@param) instead of exec procedure proc('@param').\n");
+}
+
 static int getarg(const char **s_, struct sqlclntstate *clnt, sparg_t *arg)
 {
     arg->mbuf = NULL;
@@ -6114,9 +6124,8 @@ static int getarg(const char **s_, struct sqlclntstate *clnt, sparg_t *arg)
             break;
         } else {
             // deprecating: exec proc('@param') usage, instead use exec proc(@param)
-            logmsg(LOGMSG_WARN,
-                   "Warning: passing bind parameters inside quotes and it is "
-                   "deprecated. Use exec procedure estr(@x) instead of exec procedure estr('@x')\n");
+            static pthread_once_t warn_once = PTHREAD_ONCE_INIT;
+            pthread_once(&warn_once, warn_deprecated_quoted_param);
             // lose the quotes
             ++a;
             --b;

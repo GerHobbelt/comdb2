@@ -203,6 +203,8 @@ void handle_sql_intrans_unrecoverable_error(struct sqlclntstate *clnt);
 void comdb2_set_sqlite_vdbe_dtprec(Vdbe *p);
 static int execute_sql_query_offload(struct sqlthdstate *, struct sqlclntstate *);
 static int record_query_cost(struct sql_thread *, struct sqlclntstate *);
+static void free_normalized_sql(struct sqlclntstate *clnt);
+void free_original_normalized_sql(struct sqlclntstate *clnt);
 
 static int sql_debug_logf_int(struct sqlclntstate *clnt, const char *func,
                               int line, const char *fmt, va_list args)
@@ -745,20 +747,22 @@ void sqlinit(void)
     if (sqlite3_initialize()) abort();
 }
 
-static char *vtable_lockname(sqlite3 *db, const char *vtable, int *is_system_table)
+static const char **vtable_locknames(sqlite3 *db, const char *vtable, int *is_system_table, int *lk_count)
 {
     *is_system_table = 0;
+    *lk_count = 0;
     if (vtable == NULL || db == NULL || db->aModule.count == 0)
         return NULL;
     struct Module *module;
-    char *lockname = NULL;
+    const char **locknames = NULL;
     sqlite3_mutex_enter(db->mutex);
     if ((module = sqlite3HashFind(&db->aModule, vtable)) != NULL) {
         *is_system_table = 1;
-        lockname = module->pModule->systable_lock;
+        *lk_count = module->pModule->systable_lock_count;
+        locknames = module->pModule->systable_locks;
     }
     sqlite3_mutex_leave(db->mutex);
-    return lockname;
+    return locknames;
 }
 
 static int vtable_search(char **vtables, int ntables, const char *table)
@@ -773,12 +777,14 @@ static int vtable_search(char **vtables, int ntables, const char *table)
 
 static void record_locked_vtable(struct sql_authorizer_state *pAuthState, const char *table)
 {
-    int is_system_table;
-    const char *vtable_lock = vtable_lockname(pAuthState->db, table, &is_system_table);
-    if (vtable_lock && !vtable_search(pAuthState->vTableLocks, pAuthState->numVTableLocks, vtable_lock)) {
-        pAuthState->vTableLocks =
-            (char **)realloc(pAuthState->vTableLocks, sizeof(char *) * (pAuthState->numVTableLocks + 1));
-        pAuthState->vTableLocks[pAuthState->numVTableLocks++] = strdup(vtable_lock);
+    int is_system_table, lk_cnt;
+    const char **vtable_locks = vtable_locknames(pAuthState->db, table, &is_system_table, &lk_cnt);
+    for (int i = 0; i < lk_cnt; i++) {
+        if (!vtable_search(pAuthState->vTableLocks, pAuthState->numVTableLocks, vtable_locks[i])) {
+            pAuthState->vTableLocks =
+                (char **)realloc(pAuthState->vTableLocks, sizeof(char *) * (pAuthState->numVTableLocks + 1));
+            pAuthState->vTableLocks[pAuthState->numVTableLocks++] = strdup(vtable_locks[i]);
+        }
     }
     if (is_system_table && !pAuthState->hasVTables)
         pAuthState->hasVTables = 1;
@@ -1243,13 +1249,7 @@ static void sql_statement_done(struct sql_thread *thd, struct reqlogger *logger,
 
     thd->crtshard = 0;
 
-    unsigned long long rqid = clnt->osql.rqid;
-    if (rqid != 0 && rqid != OSQL_RQID_USE_UUID)
-        reqlog_set_rqid(logger, &rqid, sizeof(rqid));
-    else if (!comdb2uuid_is_zero(clnt->osql.uuid)) {
-        /* have an "id_set" instead? */
-        reqlog_set_rqid(logger, clnt->osql.uuid, sizeof(uuid_t));
-    }
+    reqlog_set_rqid_from_clnt(logger, clnt);
 
     LISTC_T(struct sql_hist) lst;
     listc_init(&lst, offsetof(struct sql_hist, lnk));
@@ -1262,15 +1262,15 @@ static void sql_statement_done(struct sql_thread *thd, struct reqlogger *logger,
     h->cost.time = comdb2_time_epochms() - thd->startms;
     h->cost.prepTime = thd->prepms;
     h->when = thd->stime;
-    h->txnid = rqid;
+    h->txnid = clnt->osql.rqid;
 
     time_metric_add(thedb->service_time, h->cost.time);
     clnt->last_cost = (int64_t) h->cost.cost;
 
     /* request logging framework takes care of logging long sql requests */
     reqlog_set_cost(logger, h->cost.cost);
-    if (rqid) {
-        reqlog_logf(logger, REQL_INFO, "rqid=%llx", rqid);
+    if (clnt->osql.rqid) {
+        reqlog_logf(logger, REQL_INFO, "rqid=%llx", clnt->osql.rqid);
     }
     reqlog_set_netwaitus(logger, clnt->netwaitus);
 
@@ -1692,17 +1692,15 @@ static void reqlog_setup_begin_commit_rollback(struct sqlthdstate *thd, struct s
     query_stats_setup(thd, clnt);
 
     if (reqlog_get_event(thd->logger) == EV_SQL) {
-        unsigned char fp[FINGERPRINTSZ];
-        size_t len;
         char stmt[9] = {0}; // begin, commit, or rollback
         int i = 0;
         for (const char *s = clnt->sql; *s != '\0' && *s != ' ' && i < sizeof(stmt) - 1; s++, i++) {
             stmt[i] = (char) tolower(*s);
         }
-        if (gbl_fingerprint_queries) {
-            calc_fingerprint(stmt, &len, fp);
-            reqlog_set_fingerprint(thd->logger, (const char *)fp, FINGERPRINTSZ);
-        }
+
+        /* Reset so we don't print the stale fingerprint */
+        free_normalized_sql(clnt);
+        free_original_normalized_sql(clnt);
     }
     log_queue_time(thd->logger, clnt);
 }
@@ -1813,6 +1811,8 @@ int handle_sql_begin(struct sqlthdstate *thd, struct sqlclntstate *clnt,
     reqlog_logf(thd->logger, REQL_QUERY, "\"%s\" new transaction\n",
                 (clnt->sql) ? clnt->sql : "(???.)");
 
+    clnt->use_2pc = gbl_2pc;
+
     /* Latch the last commit LSN */
     assert(!clnt->modsnap_in_progress);
     if (clnt->dbtran.mode == TRANLEVEL_MODSNAP && (populate_modsnap_state(clnt) != 0)) {
@@ -1834,7 +1834,7 @@ done:
 
     if (sideeffects == TRANS_CLNTCOMM_NORMAL) {
         /* for chunks and SPs, don't end the request */
-        reqlog_end_request(thd->logger, -1, __func__, __LINE__);
+        reqlog_end_request(thd->logger, rc, __func__, __LINE__);
     }
 
     return rc;
@@ -2048,6 +2048,21 @@ void handle_sql_intrans_unrecoverable_error(struct sqlclntstate *clnt)
         abort_dbtran(clnt);
 }
 
+extern int gbl_replicant_retry_on_not_durable;
+
+static inline int should_change_client_rcode(void)
+{
+    if (bdb_attr_get(thedb->bdb_attr, BDB_ATTR_DURABLE_LSNS)) {
+        return 0;
+    }
+
+    if (gbl_replicant_retry_on_not_durable) {
+        return 0;
+    }
+
+    return 1;
+}
+
 static int do_commitrollback(struct sqlthdstate *thd, struct sqlclntstate *clnt, enum trans_clntcomm sideeffects)
 {
     int irc = 0, rc = 0, bdberr = 0;
@@ -2156,7 +2171,20 @@ static int do_commitrollback(struct sqlthdstate *thd, struct sqlclntstate *clnt,
                                            " converted-rc %d\n",
                                            rc);
                         } else if (rc == SQLITE_CLIENT_CHANGENODE) {
-                            rc = has_high_availability(clnt) ? CDB2ERR_NOTDURABLE : SQLHERR_MASTER_TIMEOUT;
+                            if (should_change_client_rcode()) {
+                                rc = SQLHERR_MASTER_TIMEOUT;
+                                sql_debug_logf(clnt, __func__, __LINE__,
+                                               "returned SQLHERR_MASTER_TIMEOUT for SQLITE_CLIENT_CHANGENODE "
+                                               "durable-lsns=%d, retry-on-not-durable=%d\n",
+                                               bdb_attr_get(thedb->bdb_attr, BDB_ATTR_DURABLE_LSNS),
+                                               gbl_replicant_retry_on_not_durable);
+                            } else {
+                                sql_debug_logf(clnt, __func__, __LINE__,
+                                               "returned CDB2ERR_NOTDURABLE for SQLITE_CLIENT_CHANGENODE "
+                                               "durable-lsns=%d, retry-on-not-durable=%d\n",
+                                               bdb_attr_get(thedb->bdb_attr, BDB_ATTR_DURABLE_LSNS),
+                                               gbl_replicant_retry_on_not_durable);
+                            }
                         }
                         irc = trans_abort_shadow(
                             (void **)&clnt->dbtran.shadow_tran, &bdberr);
@@ -2388,7 +2416,7 @@ int handle_sql_commitrollback(struct sqlthdstate *thd,
         clnt->osql.xerr.errval = ERR_BLOCK_FAILED + ERR_VERIFY;
         sql_set_sqlengine_state(clnt, __FILE__, __LINE__,
                                 SQLENG_NORMAL_PROCESS);
-        outrc = CDB2ERR_VERIFY_ERROR;
+        outrc = rc = CDB2ERR_VERIFY_ERROR;
         Pthread_mutex_lock(&clnt->wait_mutex);
         clnt->ready_for_heartbeats = 0;
         Pthread_mutex_unlock(&clnt->wait_mutex);
@@ -2450,8 +2478,10 @@ int handle_sql_commitrollback(struct sqlthdstate *thd,
              * retry.  Don't trigger code in fsql_write_response that's there
              * to catch bugs when we send back responses on a retry.
              */
-            if (clnt->continued_on_chunk_verify_error && clnt->saved_rc && clnt->saved_errstr)
-                write_response(clnt, RESPONSE_ERROR, clnt->saved_errstr, clnt->saved_rc);
+            if (clnt->continued_on_chunk_verify_error)
+                write_response(clnt, RESPONSE_ERROR,
+                               "chunk transaction completed, but a verify error occurred on at least one chunk",
+                               CDB2ERR_CONTINUE_VERIFY_ERROR);
             else
                 write_response(clnt, RESPONSE_ROW_LAST_DUMMY, NULL, 0);
         }
@@ -2533,12 +2563,13 @@ int handle_sql_commitrollback(struct sqlthdstate *thd,
 
 done:
     reset_clnt_flags(clnt);
+    reqlog_set_rqid_from_clnt(thd->logger, clnt);
     if (clnt->osql.sock_started == 0)
         comdb2uuid_clear(clnt->osql.uuid);
 
     if (sideeffects == TRANS_CLNTCOMM_NORMAL) {
         /* end request only for non-chunk and non-SP transactions */
-        reqlog_end_request(thd->logger, -1, __func__, __LINE__);
+        reqlog_end_request(thd->logger, rc, __func__, __LINE__);
     }
 
     /* if this is a retry, let the upper layer free the structure */
@@ -3330,7 +3361,7 @@ static int get_prepared_stmt_int(struct sqlthdstate *thd,
         clnt->in_sqlite_init = 0;
         if (rc == SQLITE_OK) {
             if (!prepareOnly) rc = sqlite3LockStmtTables(rec->stmt);
-        } else if (rc == SQLITE_ERROR && comdb2_get_verify_remote_schemas()) {
+        } else if (rc == SQLITE_ERROR && comdb2_get_verify_remote_schemas(clnt)) {
             sqlite3ResetFdbSchemas(thd->sqldb);
             return SQLITE_SCHEMA_REMOTE;
         }

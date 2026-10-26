@@ -22,7 +22,7 @@ ifeq ($(SKIPSSL),1)
 endif
 
 # Skip tests that need tcl
-ifeq ($(wildcard $(BUILDDIR)/tcl/libtclcdb2.so),)
+ifeq ($(wildcard $(BUILDDIR)/tests/tools/tcl/libtclcdb2.so),)
   #if we have not compiled with tcl, skip tests that require tclcdb2
   SKIPS:=$(shell ls *.test/*.tcl | xargs grep 'package require tclcdb2' | cut -f1 -d'/')
   DISABLED_TESTS:="${DISABLED_TESTS} ${SKIPS}"
@@ -97,7 +97,7 @@ basicops: basicops_nokey
 	$(shell TOTAL="${TOTAL}" $(TESTSROOTDIR)/tools/smalldelay.sh)
 	$(shell TESTDIR="${TESTDIR}" CLUSTER="${CLUSTER}" TESTSROOTDIR="${TESTSROOTDIR}" COMDB2_EXE=${COMDB2_EXE} CDB2SQL_EXE=${CDB2SQL_EXE} COPYCOMDB2_EXE=${COPYCOMDB2_EXE} COMDB2AR_EXE=${COMDB2AR_EXE} CDB2VERIFY_EXE=${CDB2VERIFY_EXE} PMUX_EXE=${PMUX_EXE} PMUXPORT=${PMUXPORT} SKIP_COPY_EXE="${SKIP_COPY_EXE}" ${TESTSROOTDIR}/tools/copy_files_to_cluster.sh > ${TESTDIR}/copy_files_to_cluster.log 2>&1 || echo "exit 1 copy_files_to_cluster failed, see ${TESTDIR}/copy_files_to_cluster.log" )
 
-showparams: 
+showparams:
 	@echo MAKECMDGOALS=${MAKECMDGOALS}
 	@echo DOALL=${DOALL}
 	@echo TESTSROOTDIR=${TESTSROOTDIR}

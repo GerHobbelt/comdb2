@@ -40,6 +40,7 @@
 
 #include <parse_lsn.h>
 #include <logmsg.h>
+#include <comdb2_atomic.h>
 
 /* internal implementation */
 typedef struct DB_Connection {
@@ -61,15 +62,15 @@ int gbl_physrep_debug = 0;
 int gbl_physrep_reconnect_interval = 3600; // force re-registration every hour
 int gbl_physrep_reconnect_penalty = 0;
 int gbl_blocking_physrep = 1;
+int64_t gbl_physrep_metadb_sql_count = 0;
 int gbl_physrep_fanout = 8;
 int gbl_physrep_max_candidates = 6;
 int gbl_physrep_max_pending_replicants = 10;
 int gbl_deferred_phys_flag = 0;
-int gbl_physrep_source_nodes_refresh_freq_sec = 10;
-int gbl_physrep_slow_replicant_check_freq_sec = 10;
-int gbl_physrep_keepalive_freq_sec = 10;
-int gbl_physrep_check_minlog_freq_sec = 10;
-int gbl_physrep_hung_replicant_check_freq_sec = 10;
+int gbl_physrep_slow_replicant_check_freq_sec = 60;
+int gbl_physrep_keepalive_freq_sec = 60;
+int gbl_physrep_hung_replicant_check_freq_sec = 60;
+int gbl_physrep_check_minlog_freq_sec = 600;
 int gbl_physrep_hung_replicant_threshold = 60;
 int gbl_physrep_revconn_check_interval = 60;
 int gbl_physrep_update_registry_interval = 60;
@@ -194,6 +195,32 @@ void physrep_alt_metadb_print(void)
     }
 }
 
+extern int get_num_cached_connections_for(const char *dbname);
+
+void physrep_metadb_cached_connections(void)
+{
+    int total = 0;
+    int count = 0;
+
+    /* Check main metadb */
+    if (gbl_physrep_metadb_name) {
+        count = get_num_cached_connections_for(gbl_physrep_metadb_name);
+        physrep_logmsg(LOGMSG_USER, "Cached connections to %s: %d\n", gbl_physrep_metadb_name, count);
+        total += count;
+    }
+
+    /* Check alternate metadbs */
+    for (int i = 0; i < gbl_altmetadb_count; i++) {
+        if (gbl_altmetadb[i].dbname) {
+            count = get_num_cached_connections_for(gbl_altmetadb[i].dbname);
+            physrep_logmsg(LOGMSG_USER, "Cached connections to %s: %d\n", gbl_altmetadb[i].dbname, count);
+            total += count;
+        }
+    }
+
+    physrep_logmsg(LOGMSG_USER, "Total cached metadb connections: %d\n", total);
+}
+
 void cleanup_hosts()
 {
     DB_Connection *cnct;
@@ -313,7 +340,7 @@ static int append_quoted_source_hosts(char *buf, int buf_len, int *rc) {
         cdb2_get_comdb2db(&comdb2dbname, &comdb2dbclass);
     }
 
-    *rc = cdb2_open(&comdb2db, comdb2dbname, comdb2dbclass, 0);
+    *rc = cdb2_open(&comdb2db, comdb2dbname, comdb2dbclass, CDB2_DISABLE_LOCAL_CACHE);
     if (*rc) {
         physrep_logmsg(LOGMSG_ERROR, "%s:%d Failed to connect to %s@%s (err: %s rc: %d)\n", __func__, __LINE__,
                        comdb2dbname, comdb2dbclass, cdb2_errstr(comdb2db), *rc);
@@ -359,7 +386,7 @@ err:
 }
 
 static int get_local_hndl(cdb2_hndl_tp **hndl) {
-    int rc = cdb2_open(hndl, gbl_dbname, "local", 0);
+    int rc = cdb2_open(hndl, gbl_dbname, "local", CDB2_DISABLE_LOCAL_CACHE);
     if (rc != 0) {
         physrep_logmsg(LOGMSG_ERROR, "%s:%d Failed to connect to %s@%s (rc: %d)\n",
                        __func__, __LINE__, gbl_dbname, "local", rc);
@@ -420,7 +447,7 @@ static int get_metadb_handle_int(cdb2_hndl_tp **hndl, char *dbname, char *host, 
             // Move to the next host for the next attempt
             *host_index = (*host_index + 1) % *host_count;
 
-            int rc = cdb2_open(hndl, dbname, direct_host, CDB2_DIRECT_CPU);
+            int rc = cdb2_open(hndl, dbname, direct_host, CDB2_DIRECT_CPU | CDB2_DISABLE_LOCAL_CACHE);
             if (rc != 0) {
                 physrep_logmsg(LOGMSG_ERROR, "%s:%d Failed to connect to %s@%s (rc: %d, attempt: %d)\n",
                                __func__, __LINE__, dbname, direct_host, rc, i+1);
@@ -455,7 +482,7 @@ static int get_metadb_handle_int(cdb2_hndl_tp **hndl, char *dbname, char *host, 
         return 1;
     }
 
-    int rc = cdb2_open(hndl, dbname, host, 0);
+    int rc = cdb2_open(hndl, dbname, host, CDB2_DISABLE_LOCAL_CACHE);
     if (rc != 0) {
         physrep_logmsg(LOGMSG_ERROR, "%s:%d Failed to connect to %s@%s (rc: %d)\n",
                        __func__, __LINE__, dbname, host, rc);
@@ -535,6 +562,7 @@ static int update_registry(cdb2_hndl_tp *repl_metadb, const char *remote_dbname,
         physrep_logmsg(LOGMSG_USER, "%s:%d Executing: %s\n", __func__, __LINE__, cmd);
     }
 
+    ATOMIC_ADD64(gbl_physrep_metadb_sql_count, 1);
     if ((rc = cdb2_run_statement(repl_metadb, cmd)) == CDB2_OK) {
         while ((rc = cdb2_next_record(repl_metadb)) == CDB2_OK)
             ;
@@ -600,6 +628,7 @@ static int send_reset_nodes_int(cdb2_hndl_tp *hndl, const char *state)
         physrep_logmsg(LOGMSG_USER, "%s:%d Executing: %s\n", __func__, __LINE__, cmd);
     }
 
+    ATOMIC_ADD64(gbl_physrep_metadb_sql_count, 1);
     if ((rc = cdb2_run_statement(hndl, cmd)) == CDB2_OK) {
         while ((rc = cdb2_next_record(hndl)) == CDB2_OK)
             ;
@@ -924,6 +953,7 @@ static int register_self(cdb2_hndl_tp *repl_metadb)
         }
 
         int candidate_leaders_count = 0;
+        ATOMIC_ADD64(gbl_physrep_metadb_sql_count, 1);
         if ((rc = cdb2_run_statement(repl_metadb, cmd)) == CDB2_OK) {
             while ((rc = cdb2_next_record(repl_metadb)) == CDB2_OK) {
                 char *dbname = (char *)cdb2_column_value(repl_metadb, 1);
@@ -996,7 +1026,7 @@ static DB_Connection *find_new_repl_db(cdb2_hndl_tp *repl_metadb, cdb2_hndl_tp *
                                __func__, __LINE__, cnct->hostname, cnct->dbname);
             }
 
-            rc = cdb2_open(repl_db, cnct->dbname, cnct->hostname, CDB2_DIRECT_CPU);
+            rc = cdb2_open(repl_db, cnct->dbname, cnct->hostname, CDB2_DIRECT_CPU | CDB2_DISABLE_LOCAL_CACHE);
             if (rc != 0) {
                 physrep_logmsg(LOGMSG_ERROR, "%s:%d: Couldn't connect to %s@%s (rc: %d error: %s)\n",
                                __func__, __LINE__, cnct->dbname,
@@ -1102,25 +1132,9 @@ int gbl_physrep_keepalive_v2 = 0;
 
 static int send_keepalive_int(cdb2_hndl_tp *metadb)
 {
-    int rc = 0, use_v2 = 0;
+    int rc = 0, use_v2 = gbl_physrep_keepalive_v2;
     char cmd[600];
     LOG_INFO info;
-
-    /* TODO: remove after v2 enabled & new-schema is everywhere */
-    if (gbl_physrep_keepalive_v2) {
-        rc = snprintf(
-            cmd, sizeof(cmd),
-            "select count(*) from comdb2_columns where tablename='comdb2_physreps' and columnname='firstfile'");
-        rc = cdb2_run_statement(metadb, cmd);
-        if (rc != CDB2_OK) {
-            physrep_logmsg(LOGMSG_ERROR, "%s:%d Failed to execute cmd %s (rc: %d)\n", __func__, __LINE__, cmd, rc);
-            return rc;
-        }
-        if (cdb2_next_record(metadb) == CDB2_OK) {
-            int64_t val = *(int64_t *)cdb2_column_value(metadb, 0);
-            use_v2 = (val != 0) ? 1 : 0;
-        }
-    }
 
     info = get_last_lsn(thedb->bdb_env);
     if (use_v2) {
@@ -1140,6 +1154,7 @@ static int send_keepalive_int(cdb2_hndl_tp *metadb)
     if (gbl_physrep_debug)
         physrep_logmsg(LOGMSG_USER, "%s:%d: Executing: %s\n", __func__, __LINE__, cmd);
 
+    ATOMIC_ADD64(gbl_physrep_metadb_sql_count, 1);
     rc = cdb2_run_statement(metadb, cmd);
     if (rc == CDB2_OK) {
         while (cdb2_next_record(metadb) == CDB2_OK) {
@@ -1200,6 +1215,7 @@ static int check_for_reverse_conn(cdb2_hndl_tp *hndl) {
     if (gbl_physrep_debug)
         physrep_logmsg(LOGMSG_USER, "%s:%d Executing: %s\n", __func__, __LINE__, cmd);
 
+    ATOMIC_ADD64(gbl_physrep_metadb_sql_count, 1);
     if ((rc = cdb2_run_statement(hndl, cmd)) == CDB2_OK) {
         while ((rc = cdb2_next_record(hndl)) == CDB2_OK) {
             int64_t val = *(int64_t *)cdb2_column_value(hndl, 0);
@@ -1261,6 +1277,7 @@ static int slow_replicants_count_int(cdb2_hndl_tp *metadb, unsigned int *count)
             "AND now() - last_keepalive >= %d",
             gbl_dbname, gbl_physrep_hung_replicant_threshold);
 
+    ATOMIC_ADD64(gbl_physrep_metadb_sql_count, 1);
     rc = cdb2_run_statement(metadb, query);
     if (rc == CDB2_OK) {
         while ((rc = cdb2_next_record(metadb)) == CDB2_OK) {
@@ -1355,6 +1372,7 @@ static int update_min_logfile_int(cdb2_hndl_tp *metadb)
         physrep_logmsg(LOGMSG_USER, "%s:%d Executing: %s\n", __func__, __LINE__, cmd);
     }
 
+    ATOMIC_ADD64(gbl_physrep_metadb_sql_count, 1);
     rc = cdb2_run_statement(metadb, cmd);
     if (rc == CDB2_OK) {
         while ((rc = cdb2_next_record(metadb)) == CDB2_OK) {
@@ -1563,13 +1581,14 @@ repl_loop:
                     physrep_logmsg(LOGMSG_USER, "%s:%d Reverse connection check: do-revcon=%d, is-revcon=%d\n",
                                    __func__, __LINE__, do_revconn, is_revconn);
                 }
+
+                /* The call might have failed.  That's okay, don't hammer metadb */
+                last_revconn_check = comdb2_time_epoch();
+
                 if (do_revconn == -1) {
-                    logmsg(LOGMSG_ERROR, "%s:%d Failed to contact physrep metadb- keeping do_revconn the same: %d\n",
+                    logmsg(LOGMSG_DEBUG, "%s:%d Failed to contact physrep metadb- keeping do_revconn the same: %d\n",
                            __func__, __LINE__, is_revconn);
                 } else {
-
-                    /* Only update timestamp on successful check */
-                    last_revconn_check = comdb2_time_epoch();
 
                     if ((do_revconn && !is_revconn) || (!do_revconn && is_revconn)) {
                         logmsg(LOGMSG_USER, "Revconn changed, do_revconn=%d, is_revconn=%d\n", do_revconn, is_revconn);
@@ -1926,6 +1945,7 @@ static void am_i_hung(time_t cur_time) {
         return;
     }
 
+    ATOMIC_ADD64(gbl_physrep_metadb_sql_count, 1);
     rc = cdb2_run_statement(repl_metadb, query);
     if (rc == CDB2_OK) {
         while ((rc = cdb2_next_record(repl_metadb)) == CDB2_OK) {

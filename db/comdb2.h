@@ -1442,6 +1442,7 @@ struct ireq {
     tran_type *sc_close_tran;
     struct schema_change_type *sc_pending;
     LISTC_T(struct schema_change_type) scs; /* all schema changes in this txn */
+    uuid_t scs_uuid;                        /* on resume, there is no sorese, but we need to know uuid for scs */
     double cost;
     uint64_t sc_seed;
     uint32_t sc_host;
@@ -1768,7 +1769,6 @@ extern int gbl_reset_queue_cursor;
 extern int gbl_readonly;
 extern int gbl_readonly_sc;
 extern int gbl_init_single_meta;
-extern unsigned long long gbl_sc_genids[MAXDTASTRIPE];
 extern int gbl_sc_usleep;
 extern int gbl_sc_wrusleep;
 extern int gbl_sc_last_writer_time;
@@ -3645,8 +3645,8 @@ const char *sc_tag_change_subtype_text(sc_tag_change_subtype);
 int cmp_index_int(struct schema *oldix, struct schema *newix, char *descr,
                   size_t descrlen);
 int get_dbtable_idx_by_name(const char *tablename);
-int open_temp_db_resume(struct ireq *iq, struct dbtable *db, char *prefix, int resume,
-                        int temp, tran_type *tran);
+int open_temp_db_resume(struct ireq *iq, struct dbtable *db, char *tablename, int resume);
+int open_temp_newdb_resume(struct ireq *iq, struct dbtable *db, int resume);
 int find_constraint(struct dbtable *db, constraint_t *ct);
 
 /* END OF SCHEMACHANGE DECLARATIONS*/
@@ -3706,7 +3706,7 @@ int is_tablename_queue(const char *);
 
 int rename_table_options(void *tran, struct dbtable *db, const char *newname);
 
-int comdb2_get_verify_remote_schemas(void);
+int comdb2_get_verify_remote_schemas(struct sqlclntstate *clnt);
 void comdb2_set_verify_remote_schemas(void);
 
 const char *thrman_get_where(struct thr_handle *thr);
@@ -3750,6 +3750,7 @@ extern int gbl_epoch_time;
 extern int gbl_watchdog_disable_at_start;
 
 extern int64_t gbl_legacy_requests;
+extern int64_t gbl_legacy_requests_all;
 
 void csc2_free_all(void);
 

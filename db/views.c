@@ -38,12 +38,17 @@
 #include "bdb_int.h"
 #include "sqlanalyze.h"
 #define VIEWS_MAX_RETENTION 1000
+#ifdef COMDB2_TEST
+#include <unistd.h>
+int gbl_debug_sleep_in_rollout = 0;
+#endif
 
 extern int gbl_is_physical_replicant;
 int gbl_partitioned_table_enabled = 1;
 int gbl_merge_table_enabled = 1;
 int gbl_retro_tpt = 1;
 int gbl_retro_tpt_verbose = 0;
+int gbl_retro_tpt_start = 24; /* default 24 hours in the future */
 
 struct timepart_shard {
     char *tblname; /* name of the table covering the shard, can be an alias */
@@ -936,6 +941,13 @@ void *_view_cron_phase1(struct cron_event *event, struct errstat *err)
 
         BDB_READLOCK(__func__);
         wrlock_schema_lk();
+#ifdef COMDB2_TEST
+        if (gbl_debug_sleep_in_rollout) {
+            logmsg(LOGMSG_USER, "%s: sleeping for %d seconds before doing rollout\n", __func__,
+                   gbl_debug_sleep_in_rollout);
+            sleep(gbl_debug_sleep_in_rollout);
+        }
+#endif
         Pthread_rwlock_wrlock(&views_lk);
 
         view = _get_view(thedb->timepart_views, name);
@@ -1214,6 +1226,13 @@ void *_view_cron_phase3(struct cron_event *event, struct errstat *err)
         bdb_thread_event(thedb->bdb_env, BDBTHR_EVENT_START_RDWR);
         BDB_READLOCK(__func__);
         wrlock_schema_lk();
+#ifdef COMDB2_TEST
+        if (gbl_debug_sleep_in_rollout) {
+            logmsg(LOGMSG_USER, "%s: sleeping for %d seconds before doing rollout\n", __func__,
+                   gbl_debug_sleep_in_rollout);
+            sleep(gbl_debug_sleep_in_rollout);
+        }
+#endif
         Pthread_rwlock_wrlock(&views_lk); /* I might decide to not lock this */
 
         rc = _views_rollout_phase3(pShardName, err);
@@ -3142,6 +3161,13 @@ void *_view_cron_new_rollout(struct cron_event *event, struct errstat *err)
         bdb_thread_event(thedb->bdb_env, BDBTHR_EVENT_START_RDWR);
         BDB_READLOCK(__func__);
         wrlock_schema_lk();
+#ifdef COMDB2_TEST
+        if (gbl_debug_sleep_in_rollout) {
+            logmsg(LOGMSG_USER, "%s: sleeping for %d seconds before doing rollout\n", __func__,
+                   gbl_debug_sleep_in_rollout);
+            sleep(gbl_debug_sleep_in_rollout);
+        }
+#endif
         Pthread_rwlock_wrlock(&views_lk);
 
         view = _get_view(thedb->timepart_views, name);
@@ -3500,35 +3526,60 @@ done:
     return rc;
 }
 
+#ifdef COMDB2_TEST
+__thread int have_views_lk = 0;
+#endif
+
 int timepart_analyze_partition(char *name, void *td, struct sqlclntstate *clnt,
                                struct errstat *err)
 {
     timepart_views_t *views = thedb->timepart_views;
     timepart_view_t *view;
+    int tblcnt = 0;
+    char **tables = NULL;
     int rc = 0;
     int i = 0;
 
     Pthread_rwlock_rdlock(&views_lk);
+#ifdef COMDB2_TEST
+    have_views_lk = 1;
+#endif
 
     view = _get_view(views, name);
     if (!view) {
         logmsg(LOGMSG_ERROR, "%s:%d could not find partition %s\n", __func__, __LINE__, name);
         errstat_set_rcstrf(err, rc = VIEW_ERR_EXIST, "no partition %s", name);
+        Pthread_rwlock_unlock(&views_lk);
         goto done;
     }
 
+    /* Cannot hold views_lk while running analyze as it inverts the locking order:
+     * analyze blocks on run_internal_sql_client which requires the schemalk */
+    tblcnt = view->nshards;
+    tables = (char **)malloc(sizeof(char *) * view->nshards);
+    for (i = 0; i < view->nshards; i++) {
+        tables[i] = strdup(view->shards[i].tblname);
+    }
+
+    Pthread_rwlock_unlock(&views_lk);
+#ifdef COMDB2_TEST
+    have_views_lk = 0;
+#endif
+
     for (i=0; i<view->nshards; i++) {
-        rc = analyze_regular_table(view->shards[i].tblname, td, clnt, err);
+        rc = analyze_regular_table(tables[i], td, clnt, err);
         if (rc) {
-            logmsg(LOGMSG_ERROR, "%s:%d analyze failed for shard %s of partition %s. rc : %d\n",
-                   __func__, __LINE__, view->shards[i].tblname, name, rc);
-            errstat_set_rcstrf(err, rc, "analyze failed shard %s of %s",
-                               view->shards[i].tblname, name);
+            logmsg(LOGMSG_ERROR, "%s:%d analyze failed for shard %s of partition %s. rc : %d\n", __func__, __LINE__,
+                   tables[i], name, rc);
+            errstat_set_rcstrf(err, rc, "analyze failed shard %s of %s", tables[i], name);
             goto done;
         }
     }
 done:
-    Pthread_rwlock_unlock(&views_lk);
+    for (i = 0; i < tblcnt; i++) {
+        free(tables[i]);
+    }
+    free(tables);
     return rc;
 }
 

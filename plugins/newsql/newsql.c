@@ -31,6 +31,10 @@
 #include "newsql.h"
 #include "cheapstack.h"
 
+#ifdef COMDB2_TEST
+#include "debug_switches.h"
+#endif
+
 void free_original_normalized_sql(struct sqlclntstate *);
 
 extern int gbl_allow_incoherent_sql;
@@ -834,7 +838,22 @@ static int newsql_row(struct sqlclntstate *clnt, struct response_data *arg,
     } else if (arg->pingpong) {
         return newsql_response_int(clnt, &r, RESPONSE_HEADER__SQL_RESPONSE_PING, 1);
     }
-    return newsql_response(clnt, &r, !clnt->rowbuffer);
+
+#ifdef COMDB2_TEST
+    if (debug_switch_stall_ssl_write()) {
+        debug_switch_set_newsql_response_is_row(1);
+    }
+#endif
+
+    int rc = newsql_response(clnt, &r, !clnt->rowbuffer);
+
+#ifdef COMDB2_TEST
+    if (debug_switch_stall_ssl_write()) {
+        debug_switch_set_newsql_response_is_row(0);
+    }
+#endif
+
+    return rc;
 }
 
 static int newsql_row_remtran(struct sqlclntstate *clnt, const char *name,
@@ -888,7 +907,21 @@ static int newsql_row_last(struct sqlclntstate *clnt)
     _has_effects(clnt, resp);
     _has_snapshot(clnt, resp);
     _has_features(clnt, resp);
-    return newsql_response(clnt, &resp, 1);
+
+#ifdef COMDB2_TEST
+    if (debug_switch_stall_ssl_write()) {
+        debug_switch_set_newsql_response_is_row(1);
+    }
+#endif
+
+    int rc = newsql_response(clnt, &resp, 1);
+
+#ifdef COMDB2_TEST
+    if (debug_switch_stall_ssl_write()) {
+        debug_switch_set_newsql_response_is_row(0);
+    }
+#endif
+    return rc;
 }
 
 static int newsql_row_last_dummy(struct sqlclntstate *clnt)
@@ -2536,6 +2569,15 @@ void free_newsql_appdata(struct sqlclntstate *clnt)
 void *(*externalMakeNewsqlAuthData)(void *, CDB2SQLQUERY__IdentityBlob *id) = NULL;
 void (*externalFreeNewsqlAuthData)(void *) = NULL;
 
+static int newsql_free_authdata(struct sqlclntstate *clnt)
+{
+    if (clnt->authdata) {
+        externalFreeNewsqlAuthData(clnt->authdata);
+        clnt->authdata = NULL;
+    }
+    return 0;
+}
+
 static void *newsql_get_authdata(struct sqlclntstate *clnt)
 {
     struct newsql_appdata *appdata = clnt->appdata;
@@ -2551,27 +2593,25 @@ static void *newsql_get_authdata(struct sqlclntstate *clnt)
         }
 
     }
-    if (clnt->authdata) {
-        externalFreeNewsqlAuthData(clnt->authdata);
-        clnt->authdata = NULL;
-    }
+    newsql_free_authdata(clnt);
     return NULL;
 }
 
-static int newsql_free_authdata(struct sqlclntstate *clnt)
-{
-    if (clnt->authdata) {
-        externalFreeNewsqlAuthData(clnt->authdata);
-        clnt->authdata = NULL;
-    }
-    return 0;
-}
-
+/* Returns the identity in the current protocol buffer.
+   The identity is invalid after the request is processed
+   and the protobuf buffer is freed. */
 void *newsql_get_identity(struct sqlclntstate *clnt)
 {
-    // latch the identity in clnt, if not there already
-    newsql_get_authdata(clnt);
-    return clnt->externalAuthUser;
+    void *id = NULL;
+    struct newsql_appdata *appdata = clnt->appdata;
+
+    if (appdata) {
+        CDB2SQLQUERY *sql_query = appdata->sqlquery;
+        if (sql_query && sql_query->identity)
+            id = sql_query->identity->principal;
+    }
+
+    return id;
 }
 
 void newsql_setup_clnt(struct sqlclntstate *clnt)

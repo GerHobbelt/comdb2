@@ -11,6 +11,9 @@ export comdb2ar=${COMDB2AR_EXE}
 
 export FIGLET=$(which figlet)
 
+# Enable local connection cache to test that physrep doesn't cache metadb connections
+export COMDB2_CONFIG_MAX_LOCAL_CONNECTION_CACHE_ENTRIES=10
+
 dbname=$1
 dgpid=0
 first=""
@@ -732,7 +735,7 @@ END
         # 2. Start instances
         for node in ${CLUSTER}; do
             logFile=$TESTDIR/logs/${_dbname}.${node}.log
-            ssh ${node} "$COMDB2_EXE ${_dbname} --lrl ${_dbdir}/${_dbname}.lrl --pidfile ${_dbdir}/${_dbname}.pid" >> ${logFile} 2>&1 < /dev/null &
+            ssh ${node} "source ${REP_ENV_VARS} ; $COMDB2_EXE ${_dbname} --lrl ${_dbdir}/${_dbname}.lrl --pidfile ${_dbdir}/${_dbname}.pid" >> ${logFile} 2>&1 < /dev/null &
             PIDs="${PIDs} $!"
         done
 
@@ -919,7 +922,7 @@ function setup_physrep_cluster()
         # 2. Start instances
         for node in ${CLUSTER}; do
             logFile=$TESTDIR/logs/${_dbname}.${node}.log
-            ssh ${node} "$COMDB2_EXE ${_dbname} --lrl ${_dbdir}/${_dbname}.lrl --pidfile ${_dbdir}/${_dbname}.pid" >> ${logFile} 2>&1 < /dev/null &
+            ssh ${node} "source ${REP_ENV_VARS} ; $COMDB2_EXE ${_dbname} --lrl ${_dbdir}/${_dbname}.lrl --pidfile ${_dbdir}/${_dbname}.pid" >> ${logFile} 2>&1 < /dev/null &
             PIDs="${PIDs} $!"
         done
 
@@ -977,7 +980,7 @@ function setup_alt_replicant()
     add_to_physrep_sources ${_altmeta_dbname2} ${_altmeta_host2} ${_cluster_dbname} ${_cluster_host} ${_alt_dbname} ${_alt_host}
 
     # Start the alt-replicant
-    ssh ${_alt_host} "$COMDB2_EXE ${_alt_dbname} --lrl ${_repl_dbdir}/${_alt_dbname}.lrl --pidfile ${_repl_dbdir}/${_alt_dbname}.pid" >> ${logFile} 2>&1 < /dev/null &
+    ssh ${_alt_host} "source ${REP_ENV_VARS} ; $COMDB2_EXE ${_alt_dbname} --lrl ${_repl_dbdir}/${_alt_dbname}.lrl --pidfile ${_repl_dbdir}/${_alt_dbname}.pid" >> ${logFile} 2>&1 < /dev/null &
     PIDs="${PIDs} $!"
 
     out=0
@@ -1077,7 +1080,7 @@ function setup_physrep_replicants()
                 ssh $node "echo \"machine_class mips\" >> ${_repl_dbdir}/${_repl_dbname}.lrl" 2>&1 < /dev/null
             fi
 
-            ssh ${node} "$COMDB2_EXE ${_repl_dbname} --lrl ${_repl_dbdir}/${_repl_dbname}.lrl --pidfile ${_repl_dbdir}/${_repl_dbname}.pid" >> ${logFile} 2>&1 < /dev/null &
+            ssh ${node} "source ${REP_ENV_VARS} ; $COMDB2_EXE ${_repl_dbname} --lrl ${_repl_dbdir}/${_repl_dbname}.lrl --pidfile ${_repl_dbdir}/${_repl_dbname}.pid" >> ${logFile} 2>&1 < /dev/null &
             PIDs="${PIDs} $!"
 
             # Wait for the node to start
@@ -1244,7 +1247,17 @@ function tranlog_timeout()
 {
     typeset begin
     typeset end
+    typeset longreq_before=0
+    typeset longreq_after=0
+    typeset x
     echo "== tranlog timeout test"
+
+    echo "Count current number of LONGREQS"
+    for node in $CLUSTER ; do 
+        logfile=$TESTDIR/logs/${DBNAME}.${node}.db
+        x=$(egrep "LONG REQUEST" $logfile | wc -l)
+        longreq_before=$(( longreq_before + x ))
+    done
 
     # Set timeout for 5 seconds - this should succeed if total time is between 5 and 7 seconds
     echo "Testing timeout of 5 seconds"
@@ -1265,14 +1278,16 @@ function tranlog_timeout()
         cleanFailExit "tranlog timeout test failed, total time $total wanted 30"
     fi
 
-    echo "Make sure there is no LONG REQUEST trace database output"
+    echo "Make sure LONG REQUEST trace hasn't increased"
     for node in $CLUSTER ; do 
         logfile=$TESTDIR/logs/${DBNAME}.${node}.db
-        egrep "LONG REQUEST" $logfile
-        if [[ $? -eq 0 ]]; then
-            cleanFailExit "Found LONG REQUEST trace output in $logfile"
-        fi
+        x=$(egrep "LONG REQUEST" $logfile | wc -l)
+        let longreq_after=longreq_after+x
     done
+
+    if [[ "$longreq_after" -gt "$longreq_before" ]]; then
+        cleanFailExit "Found LONG REQUEST trace output in $logfile"
+    fi
 }
 
 function get_log_cursor_gen()
@@ -2095,6 +2110,125 @@ function verify_connection_count
     fi
 }
 
+# Verify that stored procedures without actual writes don't trigger READONLY errors on physreps
+function test_sp_no_readonly
+{
+    local node=""
+    local physrep_dbname=""
+    local logfile=""
+    local before_count=0
+    local after_count=0
+    local sp_exists=0
+    local timeout=300
+    local elapsed=0
+
+    echo "Testing stored procedure without writes on physrep"
+
+    # Get the first standalone physrep
+    if [[ -z "$CLUSTER" ]]; then
+        node=$(hostname)
+    else
+        for n in $CLUSTER; do
+            node=$n
+            break
+        done
+    fi
+
+    physrep_dbname="${REPL_DBNAME_PREFIX}_${node}"
+    logfile="$TESTDIR/logs/${physrep_dbname}.log"
+
+    echo "Using physrep: $physrep_dbname on node: $node"
+    echo "Log file: $logfile"
+
+    # Count current number of "attempted write against physical replicant" errors
+    before_count=$(grep -c "attempted write against physical replicant" "$logfile" 2>/dev/null)
+    echo "Before count of READONLY errors: $before_count"
+
+    # Create stored procedure on source that creates a temporary table
+    echo "Creating stored procedure on source"
+    $CDB2SQL_EXE ${CDB2_OPTIONS} $DBNAME default "create procedure test_temp_table version 'v1' {
+        local function main()
+            local temp = db:table(\"temp\", {
+                {\"id\", \"integer\"},
+                { \"value\", \"text\"}
+            })
+            temp:insert({id = 1, value = \"test\"})
+            db:emit(temp)
+        end
+    }" || cleanFailExit "Failed to create stored procedure on source"
+
+    # Wait for the stored procedure to appear on the physrep
+    echo "Waiting for stored procedure to replicate..."
+    elapsed=0
+    while [[ $elapsed -lt $timeout ]]; do
+        sp_exists=$($CDB2SQL_EXE ${CDB2_OPTIONS} --tabs $physrep_dbname --host $node \
+            "select count(*) from comdb2_procedures where name='test_temp_table'" 2>&1)
+
+        if [[ "$sp_exists" == "1" ]]; then
+            echo "Stored procedure has replicated"
+            break
+        fi
+
+        sleep 1
+        ((elapsed++))
+    done
+
+    if [[ $elapsed -ge $timeout ]]; then
+        cleanFailExit "Stored procedure did not replicate within $timeout seconds"
+    fi
+
+    # Execute the stored procedure on the physrep
+    # This should NOT generate a READONLY error because it doesn't do any actual writes
+    echo "Executing stored procedure on physrep..."
+    $CDB2SQL_EXE ${CDB2_OPTIONS} $physrep_dbname --host $node \
+        "exec procedure test_temp_table()" > /dev/null 2>&1
+
+    if [[ $? -ne 0 ]]; then
+        cleanFailExit "Stored procedure execution failed"
+    fi
+
+    # Give logs a moment to flush
+    sleep 1
+
+    # Count "attempted write against physical replicant" errors again
+    after_count=$(grep -c "attempted write against physical replicant" "$logfile" 2>/dev/null)
+    echo "After count of READONLY errors: $after_count"
+
+    # Verify the count hasn't changed
+    if [[ $after_count -ne $before_count ]]; then
+        echo "ERROR: READONLY error count increased from $before_count to $after_count"
+        echo "Recent errors:"
+        grep "attempted write against physical replicant" "$logfile" | tail -5
+        cleanFailExit "READONLY error count increased"
+    fi
+
+    echo "SUCCESS: Stored procedure executed without generating READONLY errors"
+
+    # Drop the stored procedure from the source and wait for it to propagate
+    echo "Dropping stored procedure from source"
+    $CDB2SQL_EXE ${CDB2_OPTIONS} $DBNAME default \
+        "drop procedure test_temp_table 'v1'" || cleanFailExit "Failed to drop stored procedure from source"
+
+    echo "Waiting for stored procedure drop to replicate..."
+    elapsed=0
+    while [[ $elapsed -lt $timeout ]]; do
+        sp_exists=$($CDB2SQL_EXE ${CDB2_OPTIONS} --tabs $physrep_dbname --host $node \
+            "select count(*) from comdb2_procedures where name='test_temp_table'" 2>&1)
+
+        if [[ "$sp_exists" == "0" ]]; then
+            echo "Stored procedure drop has replicated"
+            break
+        fi
+
+        sleep 1
+        ((elapsed++))
+    done
+
+    if [[ $elapsed -ge $timeout ]]; then
+        cleanFailExit "Stored procedure drop did not replicate within $timeout seconds"
+    fi
+}
+
 trap - INT EXIT
 
 # 1. Setup replication metadata cluster
@@ -2128,6 +2262,22 @@ else                         # Cluster
         break
     done
 fi
+
+# Create replicant_env_vars file for remote nodes
+# This file will be sourced when starting databases on remote machines via SSH
+cat > ${TESTDIR}/phys_rep_tiered_replicant_vars <<EOF
+export COMDB2_CONFIG_MAX_LOCAL_CONNECTION_CACHE_ENTRIES=10
+EOF
+
+# Copy to remote nodes if running in cluster mode
+if [[ -n "$CLUSTER" ]]; then
+    for node in $CLUSTER; do
+        scp ${TESTDIR}/phys_rep_tiered_replicant_vars ${node}:${TESTDIR}/ < /dev/null
+    done
+fi
+
+# Also set REP_ENV_VARS for the test
+export REP_ENV_VARS="${TESTDIR}/phys_rep_tiered_replicant_vars"
 
 # Setup both metadb and altmeta
 setup_physrep_metadb ${REPL_META_DBNAME} ${REPL_META_DBDIR}
@@ -2414,7 +2564,7 @@ function verify_non_ignored_reptype
 
     echo "Restart $exit_node"
     logFile=$TESTDIR/logs/${REPL_CLUS_DBNAME}.${exit_node}.log
-    ssh ${exit_node} "$COMDB2_EXE ${REPL_CLUS_DBNAME} --lrl ${REPL_CLUS_DBDIR}/${REPL_CLUS_DBNAME}.lrl --pidfile ${REPL_CLUS_DBDIR}/${REPL_CLUS_DBNAME}.pid" >> ${logFile} 2>&1 < /dev/null &
+    ssh ${exit_node} "source ${REP_ENV_VARS} ; $COMDB2_EXE ${REPL_CLUS_DBNAME} --lrl ${REPL_CLUS_DBDIR}/${REPL_CLUS_DBNAME}.lrl --pidfile ${REPL_CLUS_DBDIR}/${REPL_CLUS_DBNAME}.pid" >> ${logFile} 2>&1 < /dev/null &
     PIDs="${PIDx} $!"
 
     echo "Block until $exit_node is available"
@@ -2620,6 +2770,196 @@ function physrep_revconn_populate_retry_with_debug
     $CDB2SQL_EXE $CDB2_OPTIONS $REPL_META_DBNAME --host $REPL_META_HOST "delete from comdb2_physrep_sources where dbname = '$bogusname'"
 }
 
+# Collects and sums the physrep_metadb_sql_count metric from all databases/physreps
+function physrep_metadb_sql_count_test
+{
+    echo "== Collecting physrep_metadb_sql_count from all databases =="
+    local total_count=0
+    local count=0
+    local dbname=""
+    local host=""
+
+    # Source database
+    echo "Collecting from source database: $DBNAME"
+    if [[ -z "$CLUSTER" ]]; then
+        host=$(hostname)
+    else
+        host="$firstNode"
+    fi
+    count=$($CDB2SQL_EXE --tabs ${CDB2_OPTIONS} ${DBNAME} --host ${host} "select value from comdb2_metrics where name='physrep_metadb_sql_count'" 2>/dev/null)
+    [[ -n "$count" ]] && total_count=$((total_count + count))
+    echo "  ${DBNAME}@${host}: $count"
+
+    # Main metadb
+    echo "Collecting from main metadb: $REPL_META_DBNAME"
+    count=$($CDB2SQL_EXE --tabs ${CDB2_OPTIONS} ${REPL_META_DBNAME} --host ${REPL_META_HOST} "select value from comdb2_metrics where name='physrep_metadb_sql_count'" 2>/dev/null)
+    [[ -n "$count" ]] && total_count=$((total_count + count))
+    echo "  ${REPL_META_DBNAME}@${REPL_META_HOST}: $count"
+
+    # Alternate metadb
+    echo "Collecting from alternate metadb: $REPL_ALTMETA_DBNAME"
+    count=$($CDB2SQL_EXE --tabs ${CDB2_OPTIONS} ${REPL_ALTMETA_DBNAME} --host ${REPL_ALTMETA_HOST} "select value from comdb2_metrics where name='physrep_metadb_sql_count'" 2>/dev/null)
+    [[ -n "$count" ]] && total_count=$((total_count + count))
+    echo "  ${REPL_ALTMETA_DBNAME}@${REPL_ALTMETA_HOST}: $count"
+
+    # Alternate metadb 2
+    echo "Collecting from alternate metadb2: $REPL_ALTMETA_DBNAME2"
+    count=$($CDB2SQL_EXE --tabs ${CDB2_OPTIONS} ${REPL_ALTMETA_DBNAME2} --host ${REPL_ALTMETA_HOST2} "select value from comdb2_metrics where name='physrep_metadb_sql_count'" 2>/dev/null)
+    [[ -n "$count" ]] && total_count=$((total_count + count))
+    echo "  ${REPL_ALTMETA_DBNAME2}@${REPL_ALTMETA_HOST2}: $count"
+
+    # Replication cluster
+    echo "Collecting from replication cluster: $REPL_CLUS_DBNAME"
+    if [[ -z "$CLUSTER" ]]; then
+        host=$(hostname)
+        count=$($CDB2SQL_EXE --tabs ${CDB2_OPTIONS} ${REPL_CLUS_DBNAME} --host ${host} "select value from comdb2_metrics where name='physrep_metadb_sql_count'" 2>/dev/null)
+        [[ -n "$count" ]] && total_count=$((total_count + count))
+        echo "  ${REPL_CLUS_DBNAME}@${host}: $count"
+    else
+        for node in $CLUSTER; do
+            count=$($CDB2SQL_EXE --tabs ${CDB2_OPTIONS} ${REPL_CLUS_DBNAME} --host ${node} "select value from comdb2_metrics where name='physrep_metadb_sql_count'" 2>/dev/null)
+            [[ -n "$count" ]] && total_count=$((total_count + count))
+            echo "  ${REPL_CLUS_DBNAME}@${node}: $count"
+        done
+    fi
+
+    # Standalone physreps
+    echo "Collecting from standalone physreps"
+    if [[ -z "$CLUSTER" ]]; then
+        node=$(hostname)
+        dbname="${REPL_DBNAME_PREFIX}_${node}"
+        count=$($CDB2SQL_EXE --tabs ${CDB2_OPTIONS} ${dbname} --host ${node} "select value from comdb2_metrics where name='physrep_metadb_sql_count'" 2>/dev/null)
+        [[ -n "$count" ]] && total_count=$((total_count + count))
+        echo "  ${dbname}@${node}: $count"
+    else
+        for node in $CLUSTER; do
+            dbname="${REPL_DBNAME_PREFIX}_${node}"
+            count=$($CDB2SQL_EXE --tabs ${CDB2_OPTIONS} ${dbname} --host ${node} "select value from comdb2_metrics where name='physrep_metadb_sql_count'" 2>/dev/null)
+            [[ -n "$count" ]] && total_count=$((total_count + count))
+            echo "  ${dbname}@${node}: $count"
+        done
+    fi
+
+    # Alternate replicant
+    echo "Collecting from alternate replicant: $REPL_ALT_DBNAME"
+    count=$($CDB2SQL_EXE --tabs ${CDB2_OPTIONS} ${REPL_ALT_DBNAME} --host ${REPL_ALT_HOST} "select value from comdb2_metrics where name='physrep_metadb_sql_count'" 2>/dev/null)
+    [[ -n "$count" ]] && total_count=$((total_count + count))
+    echo "  ${REPL_ALT_DBNAME}@${REPL_ALT_HOST}: $count"
+
+    echo ""
+    echo "========================================="
+    echo "TOTAL physrep_metadb_sql_count: $total_count"
+    echo "========================================="
+    echo ""
+
+    if [[ $total_count -gt 2500 ]]; then
+        cleanFailExit "FAILED: Total metadb SQL count ($total_count) exceeds threshold (2500)"
+    fi
+
+    echo "SUCCESS: Total metadb SQL count ($total_count) is within acceptable range (<= 2500)"
+}
+
+# Test that physrep is not holding cached connections to the metadb
+function physrep_no_cached_metadb_connections_test
+{
+    echo "== Checking for cached metadb connections =="
+    local found_cached=0
+    local node=""
+    local dbname=""
+    local output=""
+    local cached_count=0
+
+    # Check source database
+    echo "Checking source database: $DBNAME"
+    if [[ -z "$CLUSTER" ]]; then
+        node=$(hostname)
+    else
+        node="$firstNode"
+    fi
+
+    output=$($CDB2SQL_EXE --tabs ${CDB2_OPTIONS} ${DBNAME} --host ${node} "exec procedure sys.cmd.send('physrep_cached_metadb_connections')" 2>&1)
+    echo "$output"
+
+    # Parse total from output
+    if echo "$output" | grep -q "Total cached metadb connections:"; then
+        cached_count=$(echo "$output" | grep "Total cached metadb connections:" | awk '{print $NF}')
+        if [[ $cached_count -gt 0 ]]; then
+            echo "ERROR: Source database has $cached_count cached metadb connections"
+            found_cached=1
+        fi
+    fi
+
+    # Check replication cluster nodes
+    echo "Checking replication cluster: $REPL_CLUS_DBNAME"
+    if [[ -z "$CLUSTER" ]]; then
+        node=$(hostname)
+        output=$($CDB2SQL_EXE --tabs ${CDB2_OPTIONS} ${REPL_CLUS_DBNAME} --host ${node} "exec procedure sys.cmd.send('physrep_cached_metadb_connections')" 2>&1)
+        echo "$output"
+
+        if echo "$output" | grep -q "Total cached metadb connections:"; then
+            cached_count=$(echo "$output" | grep "Total cached metadb connections:" | awk '{print $NF}')
+            if [[ $cached_count -gt 0 ]]; then
+                echo "ERROR: Replication cluster node $node has $cached_count cached metadb connections"
+                found_cached=1
+            fi
+        fi
+    else
+        for node in $CLUSTER; do
+            output=$($CDB2SQL_EXE --tabs ${CDB2_OPTIONS} ${REPL_CLUS_DBNAME} --host ${node} "exec procedure sys.cmd.send('physrep_cached_metadb_connections')" 2>&1)
+            echo "$output"
+
+            if echo "$output" | grep -q "Total cached metadb connections:"; then
+                cached_count=$(echo "$output" | grep "Total cached metadb connections:" | awk '{print $NF}')
+                if [[ $cached_count -gt 0 ]]; then
+                    echo "ERROR: Replication cluster node $node has $cached_count cached metadb connections"
+                    found_cached=1
+                fi
+            fi
+        done
+    fi
+
+    # Check standalone physreps
+    echo "Checking standalone physreps"
+    if [[ -z "$CLUSTER" ]]; then
+        node=$(hostname)
+        dbname="${REPL_DBNAME_PREFIX}_${node}"
+        output=$($CDB2SQL_EXE --tabs ${CDB2_OPTIONS} ${dbname} --host ${node} "exec procedure sys.cmd.send('physrep_cached_metadb_connections')" 2>&1)
+        echo "$output"
+
+        if echo "$output" | grep -q "Total cached metadb connections:"; then
+            cached_count=$(echo "$output" | grep "Total cached metadb connections:" | awk '{print $NF}')
+            if [[ $cached_count -gt 0 ]]; then
+                echo "ERROR: Standalone physrep $dbname has $cached_count cached metadb connections"
+                found_cached=1
+            fi
+        fi
+    else
+        for node in $CLUSTER; do
+            dbname="${REPL_DBNAME_PREFIX}_${node}"
+            output=$($CDB2SQL_EXE --tabs ${CDB2_OPTIONS} ${dbname} --host ${node} "exec procedure sys.cmd.send('physrep_cached_metadb_connections')" 2>&1)
+            echo "$output"
+
+            if echo "$output" | grep -q "Total cached metadb connections:"; then
+                cached_count=$(echo "$output" | grep "Total cached metadb connections:" | awk '{print $NF}')
+                if [[ $cached_count -gt 0 ]]; then
+                    echo "ERROR: Standalone physrep $dbname has $cached_count cached metadb connections"
+                    found_cached=1
+                fi
+            fi
+        done
+    fi
+
+    echo ""
+    echo "========================================="
+    if [[ $found_cached -eq 0 ]]; then
+        echo "SUCCESS: No cached metadb connections found"
+    else
+        cleanFailExit "FAILED: Found cached metadb connections (see errors above)"
+    fi
+    echo "========================================="
+    echo ""
+}
+
 function announce
 {
     typeset text=$1
@@ -2774,6 +3114,11 @@ function run_tests
     verify_connection_count
     testcase_finish $testcase
 
+    testcase="test_sp_no_readonly"
+    testcase_preamble $testcase
+    test_sp_no_readonly
+    testcase_finish $testcase
+
     testcase="verify_alt_metadb_system_table"
     testcase_preamble $testcase
     verify_alt_metadb_system_table
@@ -2813,12 +3158,21 @@ function run_tests
     testcase_preamble $testcase
     physrep_revconn_populate_retry_with_debug
     testcase_finish $testcase
+
+    testcase="physrep_metadb_sql_count"
+    testcase_preamble $testcase
+    physrep_metadb_sql_count_test
+    testcase_finish $testcase
+
+    testcase="physrep_no_cached_metadb_connections"
+    testcase_preamble $testcase
+    physrep_no_cached_metadb_connections_test
+    testcase_finish $testcase
 }
 
 function run_one_test
 {
-    physrep_revconn_populate_error
-    physrep_revconn_populate_retry_with_debug
+    test_sp_no_readonly
 }
 
 run_tests

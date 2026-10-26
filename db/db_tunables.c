@@ -46,6 +46,8 @@ extern int gbl_sleep_5s_after_caching_table_versions;
 extern int gbl_transactional_drop_plus_rename;
 extern int gbl_bulk_import_validation_werror;
 extern int gbl_debug_sleep_during_bulk_import;
+extern int gbl_enable_bulk_import;
+extern int gbl_enable_bulk_import_different_tables;
 extern int gbl_debug_stall_in_oplog_seed;
 extern int gbl_waitalive_iterations;
 extern int gbl_allow_anon_id_for_spmux;
@@ -149,6 +151,7 @@ extern int gbl_round_robin_stripes;
 extern int skip_clear_queue_extents;
 extern int gbl_rep_skip_recovery;
 extern int gbl_retrieve_gen_from_ckp;
+extern int gbl_emit_gen_commits;
 extern int gbl_recovery_ckp;
 extern int gbl_reproduce_ckp_bug;
 extern int gbl_sample_queries;
@@ -193,6 +196,7 @@ extern int gbl_all_prepare_abort;
 extern int gbl_all_prepare_leak;
 extern int gbl_flush_on_prepare;
 extern int gbl_debug_sleep_before_prepare;
+static char *gbl_debug_default_string_update = "debug_default_string_update_value";
 extern int gbl_wait_for_prepare_seqnum;
 extern int gbl_flush_replicant_on_prepare;
 extern int gbl_slow_rep_log_get_loop;
@@ -521,6 +525,7 @@ extern int gbl_physrep_update_registry_interval;
 extern int gbl_physrep_i_am_metadb;
 extern int gbl_physrep_keepalive_v2;
 extern int gbl_physrep_keepalive_freq_sec;
+extern int gbl_physrep_slow_replicant_check_freq_sec;
 extern int gbl_physrep_max_candidates;
 extern int gbl_physrep_reconnect_penalty;
 extern int gbl_physrep_reconnect_interval;
@@ -595,6 +600,7 @@ extern int gbl_transaction_grace_period;
 extern int gbl_partition_sc_reorder;
 extern int gbl_retro_tpt;
 extern int gbl_retro_tpt_verbose;
+extern int gbl_retro_tpt_start;
 extern int gbl_dohsql_joins;
 extern int gbl_altersc_latency;
 extern int gbl_altersc_delay_usec;
@@ -1261,6 +1267,13 @@ static int file_copier_update(void *context, void *value)
     return 0;
 }
 
+static int iam_metrics_namespace_update(void *context, void *value)
+{
+    comdb2_tunable *tunable = (comdb2_tunable *)context;
+    *(char **)tunable->var = intern((char *)value);
+    return 0;
+}
+
 static void *file_permissions_value(void *context)
 {
     static char val[15];
@@ -1400,6 +1413,14 @@ int register_tunable(comdb2_tunable *tunable)
     /* Keep tunable names in lower case (to be consistent). */
     tunable_tolower(t->name);
 
+    // Ensure the initial value for tunables without an update function
+    // is heap-allocated so the default update handler can safely free() it.
+    if ((tunable->type == TUNABLE_STRING || tunable->type == TUNABLE_RAW) && !tunable->update) {
+        if (tunable->var && *(char **)tunable->var) {
+            *((char **)tunable->var) = strdup(*(char **)tunable->var);
+        }
+    }
+
     t->descr = tunable->descr;
 
     if (tunable->type >= TUNABLE_INVALID) {
@@ -1456,6 +1477,18 @@ const char *tunable_type(comdb2_tunable_type type)
     default: assert(0);
     }
     return "???";
+}
+
+static int enable_bulk_import_different_tables_update(void *context, void *value)
+{
+    int val = *(int *)value;
+    if (val) {
+        gbl_enable_bulk_import = 1;
+        gbl_enable_bulk_import_different_tables = 1;
+    } else {
+        gbl_enable_bulk_import_different_tables = 0;
+    }
+    return 0;
 }
 
 /* Register all db tunables. */
