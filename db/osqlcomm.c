@@ -5444,12 +5444,12 @@ int osql_comm_diffstat(struct reqlogger *statlogger, int *have_scon_header)
 
 static void net_startthread_rtn(void *arg)
 {
-    bdb_thread_event((bdb_state_type *)arg, 1);
+    bdb_thread_event((bdb_state_type *)arg, BDBTHR_EVENT_START);
 }
 
 static void net_stopthread_rtn(void *arg)
 {
-    bdb_thread_event((bdb_state_type *)arg, 0);
+    bdb_thread_event((bdb_state_type *)arg, BDBTHR_EVENT_DONE);
 }
 
 static void net_osql_master_check(void *hndl, void *uptr, char *fromhost,
@@ -6121,7 +6121,7 @@ static int start_schema_change_tran_wrapper(const char *tblname,
                 iq->osql_flags |= OSQL_FLAGS_SCDONE;
             else {
                 /* potential downgrade during the last shard processing */
-                iq->osql_flags ^= OSQL_FLAGS_SCDONE;
+                iq->osql_flags &= ~OSQL_FLAGS_SCDONE;
             }
         }
     } else {
@@ -6255,7 +6255,7 @@ static int start_schema_change_tran_wrapper_merge(const char *tblname,
             iq->osql_flags |= OSQL_FLAGS_SCDONE;
         else {
             /* potential downgrade during the last shard processing */
-            iq->osql_flags ^= OSQL_FLAGS_SCDONE;
+            iq->osql_flags &= ~OSQL_FLAGS_SCDONE;
         }
     }
     return rc;
@@ -6291,7 +6291,7 @@ static int _process_single_table_sc_merge(struct ireq *iq)
             iq->osql_flags |= OSQL_FLAGS_SCDONE;
         else {
             /* potential downgrade during the last shard processing */
-            iq->osql_flags ^= OSQL_FLAGS_SCDONE;
+            iq->osql_flags &= ~OSQL_FLAGS_SCDONE;
         }
         return ERR_SC;
     }
@@ -6359,7 +6359,7 @@ static int _process_partitioned_table_merge(struct ireq *iq)
             if (rc != SC_MASTER_DOWNGRADE)
                 iq->osql_flags |= OSQL_FLAGS_SCDONE;
             else
-                iq->osql_flags ^= OSQL_FLAGS_SCDONE;
+                iq->osql_flags &= ~OSQL_FLAGS_SCDONE;
             return ERR_SC;
         }
 
@@ -6380,7 +6380,7 @@ static int _process_partitioned_table_merge(struct ireq *iq)
             if (rc != SC_MASTER_DOWNGRADE)
                 iq->osql_flags |= OSQL_FLAGS_SCDONE;
             else
-                iq->osql_flags ^= OSQL_FLAGS_SCDONE;
+                iq->osql_flags &= ~OSQL_FLAGS_SCDONE;
             return ERR_SC;
         }
 
@@ -6649,7 +6649,7 @@ static int _process_single_table_sc_partitioning(struct ireq *iq)
                 if (rc != SC_MASTER_DOWNGRADE)
                     iq->osql_flags |= OSQL_FLAGS_SCDONE;
                 else
-                    iq->osql_flags ^= OSQL_FLAGS_SCDONE;
+                    iq->osql_flags &= ~OSQL_FLAGS_SCDONE;
             }
         }
     }
@@ -7810,8 +7810,7 @@ done_delete:
 
         /* was error? verify error ? */
         if (rc != 1) {
-            if ((bdberr == 0 && rc == 0) ||
-                (bdberr == IX_PASTEOF && rc == -1)) {
+            if ((bdberr == 0 && rc == 0) || (bdberr == IX_PASTEOF && rc == -1) || (bdberr == IX_EMPTY && rc == -1)) {
                 /* verify error */
                 err->ixnum = -1; /* data */
                 err->errcode = ERR_CONSTR;

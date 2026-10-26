@@ -5096,6 +5096,11 @@ int sqlite3BtreeCommit(Btree *pBt)
         goto done;
     }
 
+    /* have we set an error because client d/c ? */
+    if (clnt->query_rc == CDB2ERR_IO_ERROR) {
+        return sqlite3BtreeRollback(pBt, 0, 0);
+    }
+
     clnt->recno = 0;
 
     /* reset the state of the sqlengine */
@@ -6622,7 +6627,7 @@ int sqlite3BtreeCloseCursor(BtCursor *pCur)
 
     cursorid = pCur->cursorid;
     if (pCur->bt && pCur->bt->is_remote &&
-        pCur->rootpage != RTPAGE_SQLITE_MASTER) /* sqlite_master is local */
+        (pCur->rootpage != RTPAGE_SQLITE_MASTER || !fdb_master_is_local(pCur))) /* is sqlite_master local ? */
     {
         /* release the fdb cursor */
         if (pCur->fdbc) {
@@ -11999,12 +12004,12 @@ static pthread_t stat4dump_tid = {0};
 
 void *stat4dump_thread(void *arg)
 {
-    bdb_thread_event(thedb->bdb_env, BDBTHR_EVENT_START_RDONLY);
+    bdb_thread_event(thedb->bdb_env, BDBTHR_EVENT_START);
     logmsg(LOGMSG_USER, "stat4dump_thread started\n");
     while (gbl_debug_stat4dump_loop) {
         stat4dump(1, NULL, 0);
     }
-    bdb_thread_event(thedb->bdb_env, BDBTHR_EVENT_DONE_RDONLY);
+    bdb_thread_event(thedb->bdb_env, BDBTHR_EVENT_DONE);
     logmsg(LOGMSG_USER, "stat4dump_thread stopped\n");
     stat4dump_tid = 0;
     return NULL;
@@ -13141,6 +13146,7 @@ long long run_sql_thd_return_ll(const char *query, struct sql_thread *thd,
 
     struct sqlclntstate clnt;
     start_internal_sql_clnt(&clnt);
+    clnt.current_user.bypass_auth = 1;
     strncpy0(clnt.tzname, "UTC", sizeof(clnt.tzname));
     sql_set_sqlengine_state(&clnt, __FILE__, __LINE__, SQLENG_NORMAL_PROCESS);
     clnt.dbtran.mode = TRANLEVEL_SOSQL;

@@ -439,10 +439,8 @@ enum {
 /* Copied verbatim from bdb_api.h since we don't expose that file to most
  * modules. */
 enum {
-    COMDB2_THR_EVENT_DONE_RDONLY = 0,
-    COMDB2_THR_EVENT_START_RDONLY = 1,
-    COMDB2_THR_EVENT_DONE_RDWR = 2,
-    COMDB2_THR_EVENT_START_RDWR = 3
+    COMDB2_THR_EVENT_DONE = 0,
+    COMDB2_THR_EVENT_START = 1,
 };
 
 enum lclop {
@@ -1622,6 +1620,7 @@ typedef struct {
 extern int gbl_sc_timeoutms;
 extern int gbl_trigger_timepart;
 extern int gbl_multitable_ddl;
+extern int gbl_max_sc_lists;
 
 extern int64_t gbl_num_auth_allowed;
 extern int64_t gbl_num_auth_denied;
@@ -1654,6 +1653,8 @@ extern int gbl_uses_externalauth;
 extern int gbl_uses_simpleauth;
 extern int gbl_uses_externalauth_connect;
 extern int gbl_externalauth_warn;
+extern int gbl_consumer_auth_warnonly;
+extern int gbl_admin_bypass_externalauth;
 extern int gbl_identity_cache_max;
 extern int gbl_authorization_cache_max;
 extern int gbl_authentication_cache_ageout;
@@ -3742,7 +3743,6 @@ void destroy_password_cache();
 
 extern int gbl_rcache;
 extern int gbl_throttle_txn_chunks_msec;
-extern int gbl_sql_release_locks_on_slow_reader;
 extern int gbl_fail_client_write_lock;
 extern int gbl_server_admin_mode;
 

@@ -564,8 +564,19 @@ REGISTER_TUNABLE("fdb_default_version",
                  "Override the default fdb version",
                  TUNABLE_INTEGER, &gbl_fdb_default_ver, 0, NULL, NULL,
                  fdb_default_ver_update, NULL);
-REGISTER_TUNABLE("fdbdebg", NULL, TUNABLE_INTEGER, &gbl_fdb_track, 0, NULL, NULL, NULL, NULL);
-REGISTER_TUNABLE("fdbtrackhints", NULL, TUNABLE_INTEGER, &gbl_fdb_track_hints, READONLY, NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("fdbdebg", "Spew debug information for fdb", TUNABLE_INTEGER, &gbl_fdb_track, 0, NULL, NULL, NULL,
+                 NULL);
+REGISTER_TUNABLE("fdbtrackhints", "Track hint usage for fdb cursors", TUNABLE_INTEGER, &gbl_fdb_track_hints, READONLY,
+                 NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("fdb_watchdog_sec", "How often fdb watchdog runs, in seconds (Default: 60)", TUNABLE_INTEGER,
+                 &gbl_fdb_watchdog_secs, 0, NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("fdb_watchdog_latency_sec",
+                 "Spew if a fdb ping takes longer than this value, in seconds (Default: 59)", TUNABLE_INTEGER,
+                 &gbl_fdb_watchdog_latency_secs, 0, NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("fdb_watchdog_debug", "Introduces a long lock wait for fdb array to test fdb watchdog",
+                 TUNABLE_INTEGER, &gbl_fdb_watchdog_debug, INTERNAL, NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("fdb_watchdog_alerts", "Output only, reports how many fdb watchdog alerts were reported",
+                 TUNABLE_INTEGER, &gbl_fdb_watchdog_alerts, READONLY, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("forbid_ulonglong", "Disallow u_longlong. (Default: on)", TUNABLE_BOOLEAN, &gbl_forbid_ulonglong,
                  NOARG | READEARLY, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("force_highslot", NULL, TUNABLE_BOOLEAN, &gbl_force_highslot, READONLY | NOARG, NULL, NULL, NULL,
@@ -789,6 +800,8 @@ REGISTER_TUNABLE("max_lua_instructions",
                  "procedure is looping and kill it. (Default: 10000)",
                  TUNABLE_INTEGER, &gbl_max_lua_instructions, 0, NULL,
                  NULL, NULL, NULL);
+REGISTER_TUNABLE("max_key_size_new", "Use new logic for checking max key size (Default: on)", TUNABLE_INTEGER,
+                 &gbl_max_key_size_new, 0, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("max_num_compact_pages_per_txn", NULL, TUNABLE_INTEGER,
                  &gbl_max_num_compact_pages_per_txn, 0, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("maxq",
@@ -1450,6 +1463,12 @@ REGISTER_TUNABLE("sql_logfill_lookahead_records",
                  &gbl_sql_logfill_lookahead_records, READONLY, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("sql_logfill_next_timeout", "Max amount of time logfill blocked on transaction-logs.  (Default: 10)",
                  TUNABLE_INTEGER, &gbl_sql_logfill_next_timeout, 0, NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("sql_logfill_auto_disabled",
+                 "Set to 1 when sql-logfill has been auto-disabled due to consecutive failures.  (Default: 0)",
+                 TUNABLE_INTEGER, (int *)&gbl_sql_logfill_auto_disabled, READONLY, NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("sql_logfill_autodisable_threshold",
+                 "Disable sql-logfill after this many consecutive authentication failures.  (Default: 5)",
+                 TUNABLE_INTEGER, &gbl_sql_logfill_autodisable_threshold, 0, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("periodic_rep_report", "Report replication status every second.  (Default: on)", TUNABLE_BOOLEAN,
                  &gbl_periodic_rep_report, 0, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("rep_verify_always_grab_writelock", "Force every rep_verify to grab writelock.", TUNABLE_BOOLEAN,
@@ -2411,6 +2430,12 @@ REGISTER_TUNABLE("externalauth_warn", "Warn instead of returning error in case o
                  TUNABLE_BOOLEAN, &gbl_externalauth_warn, NOARG | READEARLY,
                  NULL, NULL, NULL, NULL);
 
+REGISTER_TUNABLE("consumer_auth_warnonly",
+                 "Warn instead of denying access for consumer stored procedures (Default: on)", TUNABLE_BOOLEAN,
+                 &gbl_consumer_auth_warnonly, NOARG, NULL, NULL, NULL, NULL);
+
+REGISTER_TUNABLE("admin_bypass_externalauth", "Allow admin connections to bypass external auth checks (Default: OFF)",
+                 TUNABLE_BOOLEAN, &gbl_admin_bypass_externalauth, NOARG | READEARLY, NULL, NULL, NULL, NULL);
 
 REGISTER_TUNABLE("view_feature", "Enables support for VIEWs (Default: ON)",
                  TUNABLE_BOOLEAN, &gbl_view_feature, 0, NULL, NULL, NULL, NULL);
@@ -2548,6 +2573,9 @@ REGISTER_TUNABLE("partition_sc_reorder", "If the schema change is serialized for
 REGISTER_TUNABLE("partition_retroactively",
                  "Disable/enable time partition syntax to retroactively partition an existing table (Default: ON)",
                  TUNABLE_BOOLEAN, &gbl_retro_tpt, 0, NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("legacy_tpt_partition",
+                 "Disable/enable time partition syntax CREATE TIME PARTITION that generates legacy tpts (Default: ON)",
+                 TUNABLE_BOOLEAN, &gbl_legacy_tpt, 0, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("partition_retroactively_verbose",
                  "Disable/enable data routing debugging for retroactively time partitioning (Default: OFF)",
                  TUNABLE_BOOLEAN, &gbl_retro_tpt_verbose, 0, NULL, NULL, NULL, NULL);
@@ -2580,6 +2608,9 @@ REGISTER_TUNABLE(
 REGISTER_TUNABLE("multitable_ddl",
                  "Enables single schema change object ddl implementation (default: off)",
                  TUNABLE_BOOLEAN, &gbl_multitable_ddl, 0, NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("max_sc_lists",
+                 "Limit how many total schema change lists object can coexist in llmeta (Default :10000)",
+                 TUNABLE_INTEGER, &gbl_max_sc_lists, 0, NULL, NULL, NULL, NULL);
 
 REGISTER_TUNABLE("sc_history_max_rows", "Max number of rows returned in comdb2_sc_history (Default: 1000)",
                  TUNABLE_INTEGER, &gbl_sc_history_max_rows, 0, NULL, NULL, NULL, NULL);
@@ -2599,10 +2630,8 @@ REGISTER_TUNABLE("iam_dbname",
                  "override dbname for IAM",
                  TUNABLE_STRING, &gbl_iam_dbname, READEARLY | READONLY, NULL,
                  NULL, NULL, NULL);
-REGISTER_TUNABLE("iam_base_bri",
-                 "base resource identifier for IAM",
-                 TUNABLE_STRING, &gbl_iam_base_bri, READEARLY | READONLY, NULL,
-                 NULL, NULL, NULL);
+REGISTER_TUNABLE("iam_base_bri", "base resource identifier for IAM", TUNABLE_STRING, &gbl_iam_base_bri, READEARLY, NULL,
+                 iam_base_bri_verify, iam_base_bri_update, NULL);
 REGISTER_TUNABLE("iam_metrics_namespace", "metrics namespace for IAM user metrics (default: comdb2-iam)",
                  TUNABLE_STRING, &gbl_iam_metrics_namespace, READEARLY | READONLY, NULL, NULL,
                  iam_metrics_namespace_update, NULL);

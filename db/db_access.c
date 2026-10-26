@@ -63,13 +63,18 @@ int reject_anon_id(struct sqlclntstate *clnt)
 
 int (*externalComdb2AuthenticateUserMakeRequest)(void *, const char *) = NULL;
 
-void get_client_origin(char *out, size_t outlen, struct sqlclntstate *clnt) {
-    snprintf(out, outlen,
-            "%s:origin:%s:pid:%d",
-            clnt->argv0 ? clnt->argv0 : "?",
-            clnt->origin ? clnt->origin: "?",
-            clnt->conninfo.pid);
-} 
+void get_client_origin(char *out, size_t outlen, struct sqlclntstate *clnt)
+{
+    int off = snprintf(out, outlen, "%s:origin:%s:pid:%d", clnt->argv0 ? clnt->argv0 : "?",
+                       clnt->origin ? clnt->origin : "?", clnt->conninfo.pid);
+    const char *api = clnt->plugin.api_type(clnt);
+    if (api && off < outlen)
+        off += snprintf(out + off, outlen - off, ":api_type:%s", api);
+    if (clnt->api_driver_name && off < outlen)
+        off += snprintf(out + off, outlen - off, ":driver_name:%s", clnt->api_driver_name);
+    if (clnt->api_driver_version && off < outlen)
+        snprintf(out + off, outlen - off, ":driver_version:%s", clnt->api_driver_version);
+}
 
 int gbl_fdb_auth_error = 0;
 
@@ -95,8 +100,8 @@ int check_user_password(struct sqlclntstate *clnt)
     }
 
     if ((gbl_uses_externalauth || gbl_uses_externalauth_connect) &&
-            (externalComdb2AuthenticateUserMakeRequest || debug_switch_ignore_null_auth_func()) &&
-            !clnt->admin && !clnt->current_user.bypass_auth) {
+        (externalComdb2AuthenticateUserMakeRequest || debug_switch_ignore_null_auth_func()) &&
+        !(clnt->admin && gbl_admin_bypass_externalauth) && !clnt->current_user.bypass_auth) {
         clnt->authdata = get_authdata(clnt);
         if (clnt->allow_make_request)
             return 0;
@@ -209,7 +214,8 @@ int check_sql_access(struct sqlthdstate *thd, struct sqlclntstate *clnt)
     else
         rc = check_user_password(clnt);
 
-    if ((gbl_uses_externalauth || gbl_uses_externalauth_connect) && externalComdb2AuthenticateUserMakeRequest && !clnt->admin) {
+    if ((gbl_uses_externalauth || gbl_uses_externalauth_connect) && externalComdb2AuthenticateUserMakeRequest &&
+        !(clnt->admin && gbl_admin_bypass_externalauth)) {
         if (rc == 0 && gbl_uses_externalauth_connect)
             clnt->authgen = bpfunc_auth_gen;
         return rc;
@@ -260,16 +266,12 @@ int access_control_check_sql_write(struct BtCursor *pCur,
         return 0;
     }
 
-    if (gbl_uses_externalauth && !clnt->admin && (thd->clnt->in_sqlite_init == 0) &&
+    if (gbl_uses_externalauth && !(clnt->admin && gbl_admin_bypass_externalauth) && (thd->clnt->in_sqlite_init == 0) &&
         externalComdb2AuthenticateUserWrite && !clnt->current_user.bypass_auth) {
         if ((authdata = get_authdata(clnt)) != NULL)
             clnt->authdata = authdata;
         char client_info[1024];
-        snprintf(client_info, sizeof(client_info),
-                 "%s:origin:%s:pid:%d",
-                 clnt->argv0 ? clnt->argv0 : "?",
-                 clnt->origin ? clnt->origin: "?",
-                 clnt->conninfo.pid);
+        get_client_origin(client_info, sizeof(client_info), clnt);
         if (!clnt->authdata && clnt->secure && !gbl_allow_anon_id_for_spmux) {
             return reject_anon_id(clnt);
         }
@@ -346,17 +348,12 @@ int access_control_check_sql_read(struct BtCursor *pCur, struct sql_thread *thd,
     }
     /* Check read access if its not user schema. */
     /* Check it only if engine is open already. */
-    if (gbl_uses_externalauth && (thd->clnt->in_sqlite_init == 0) &&
-        externalComdb2AuthenticateUserRead && !clnt->admin /* not admin connection */
-        && !clnt->current_user.bypass_auth /* not analyze */) {
+    if (gbl_uses_externalauth && (thd->clnt->in_sqlite_init == 0) && externalComdb2AuthenticateUserRead &&
+        !(clnt->admin && gbl_admin_bypass_externalauth) && !clnt->current_user.bypass_auth /* not analyze */) {
         if ((authdata = get_authdata(clnt)) != NULL)
             clnt->authdata = authdata;
         char client_info[1024];
-        snprintf(client_info, sizeof(client_info),
-                 "%s:origin:%s:pid:%d",
-                 clnt->argv0 ? clnt->argv0 : "?",
-                 clnt->origin ? clnt->origin: "?",
-                 clnt->conninfo.pid);
+        get_client_origin(client_info, sizeof(client_info), clnt);
         if (!clnt->authdata && clnt->secure && !gbl_allow_anon_id_for_spmux)
             return reject_anon_id(clnt);
         if (gbl_externalauth_warn && !clnt->authdata) {
@@ -419,7 +416,7 @@ int access_control_check_write(struct ireq *iq, tran_type *trans, int *bdberr)
 {
     int rc = 0;
 
-    if (gbl_uses_externalauth && iq->authdata && externalComdb2AuthenticateUserRead) {
+    if (gbl_uses_externalauth && iq->usedb && externalComdb2AuthenticateUserWrite) {
         rc = externalComdb2AuthenticateUserWrite(iq->authdata, iq->usedb->tablename, iq->corigin);
         if (rc)
             rc = ERR_ACCESS;
@@ -437,7 +434,7 @@ int access_control_check_read(struct ireq *iq, tran_type *trans, int *bdberr)
 {
     int rc = 0;
 
-    if (gbl_uses_externalauth && iq->authdata && externalComdb2AuthenticateUserRead && iq->usedb) {
+    if (gbl_uses_externalauth && iq->usedb && externalComdb2AuthenticateUserRead) {
         rc = externalComdb2AuthenticateUserRead(iq->authdata, iq->usedb->tablename, iq->corigin);
         if (rc)
             rc = ERR_ACCESS;
@@ -477,16 +474,11 @@ int comdb2_check_vtab_access(sqlite3 *db, sqlite3_module *module)
             return SQLITE_OK;
         }
 
-        if (gbl_uses_externalauth && (thd->clnt->in_sqlite_init == 0) &&
-            externalComdb2AuthenticateUserRead && !clnt->admin /* not admin connection */
-            && !clnt->current_user.bypass_auth /* not analyze */) {
+        if (gbl_uses_externalauth && (thd->clnt->in_sqlite_init == 0) && externalComdb2AuthenticateUserRead &&
+            !(clnt->admin && gbl_admin_bypass_externalauth) && !clnt->current_user.bypass_auth /* not analyze */) {
             clnt->authdata = get_authdata(clnt);
             char client_info[1024];
-            snprintf(client_info, sizeof(client_info),
-                     "%s:origin:%s:pid:%d",
-                     clnt->argv0 ? clnt->argv0 : "?",
-                     clnt->origin ? clnt->origin: "?",
-                     clnt->conninfo.pid);
+            get_client_origin(client_info, sizeof(client_info), clnt);
             if (!clnt->authdata && clnt->secure && !gbl_allow_anon_id_for_spmux)
                 return reject_anon_id(clnt);
             if (gbl_externalauth_warn && !clnt->authdata) {

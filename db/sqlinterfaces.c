@@ -168,8 +168,6 @@ extern int gbl_print_syntax_err;
 extern int gbl_max_sqlcache;
 extern int gbl_track_sqlengine_states;
 extern struct ruleset *gbl_ruleset;
-extern int gbl_sql_release_locks_on_slow_reader;
-extern int gbl_sql_no_timeouts_on_release_locks;
 extern int get_snapshot(struct sqlclntstate *clnt, int *f, int *o);
 
 extern void clnt_try_enable_logdel(struct sqlclntstate *clnt);
@@ -283,11 +281,6 @@ static inline void comdb2_set_sqlite_vdbe_dtprec_int(Vdbe *p,
                                                      struct sqlclntstate *clnt)
 {
     p->dtprec = clnt->dtprec;
-}
-
-int disable_server_sql_timeouts(void)
-{
-    return gbl_sql_release_locks_on_slow_reader && gbl_sql_no_timeouts_on_release_locks;
 }
 
 #define XRESPONSE(x) #x,
@@ -3458,20 +3451,23 @@ int bind_parameters(struct reqlogger *logger, sqlite3_stmt *stmt, struct sqlclnt
             rc = SQLITE_ERROR;
             goto out;
         }
-        if (!sample_queries && p.pos == 0) {
-            p.pos = sqlite3_bind_parameter_index(stmt, p.name);
-        }
-        if (!sample_queries && p.pos == 0) {
-            rc = SQLITE_ERROR;
-            goto out;
+        if (!sample_queries) {
+            if (p.pos == 0) {
+                p.pos = sqlite3_bind_parameter_index(stmt, p.name);
+            }
+            if (p.pos <= 0 || p.pos > params) {
+                rc = SQLITE_ERROR;
+                goto out;
+            }
         }
 
         char *name;
-        if (strlen(p.name) <= 0) { // name is blank because this was from cdb2_bind_index()
+        if (strlen(p.name) == 0) { // name is blank because this was from cdb2_bind_index()
             name = intspace;
             sprintf(name, "?%d", p.pos);
-        } else
+        } else {
             name = p.name;
+        }
 
         if (p.null || p.type == COMDB2_NULL_TYPE) {
             if (!sample_queries)
@@ -3568,7 +3564,7 @@ carray_err:     *err = sqlite3_mprintf("carray_bind: invalid param:%s count:%d t
         }
     }
 out:if (rc) {
-        *err = sqlite3_mprintf("Bad parameter:%s type:%d\n", p.name, p.type);
+        *err = sqlite3_mprintf("bad parameter name:%s type:%d\n", p.name, p.type);
     }
     return rc;
 }
@@ -4013,7 +4009,14 @@ static int run_stmt(struct sqlthdstate *thd, struct sqlclntstate *clnt,
     }
 
     if ((rc = send_columns(clnt, stmt)) != 0) {
-        return rc;
+        /* read only requests */
+        if (clnt->isselect || v->explain)
+            return rc;
+        /* if we are in a single write transaction and client disconnected, set error here
+         * to let sqlite know we want a rollback
+         * NOTE: explicit transactions do not send columns here so they will not get an error
+         */
+        clnt->query_rc = CDB2ERR_IO_ERROR;
     }
 
     if (clnt->intrans == 0) {
@@ -5622,9 +5625,6 @@ int sbuf_is_local(COMDB2BUF *sb)
 
 int recover_deadlock_evbuffer(struct sqlclntstate *clnt)
 {
-    if (!gbl_sql_release_locks_on_slow_reader) {
-        return 0;
-    }
     int waiters = -1, lock_desired = -1;
     if ((waiters = bdb_curtran_has_waiters(thedb->bdb_env, clnt->dbtran.cursor_tran)) == 0
         && (lock_desired = bdb_lock_desired(thedb->bdb_env)) == 0
@@ -6995,6 +6995,9 @@ void start_internal_sql_clnt(struct sqlclntstate *clnt)
     plugin_set_callbacks(clnt, internal);
     clnt->dbtran.mode = TRANLEVEL_SOSQL;
     clr_high_availability(clnt);
+    clnt->argv0 = strdup("comdb2.tsk");
+    clnt->origin = gbl_myhostname;
+    clnt->conninfo.pid = gbl_mypid;
 }
 
 int run_internal_sql_clnt(struct sqlclntstate *clnt, char *sql)

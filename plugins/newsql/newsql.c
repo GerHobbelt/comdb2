@@ -1933,7 +1933,7 @@ int process_set_commands(struct sqlclntstate *clnt, CDB2SQLQUERY *sql_query)
                 sqlstr += 9;
                 sqlstr = skipws(sqlstr);
                 char *spname = sqlstr;
-                while (!isspace(*sqlstr)) {
+                while (*sqlstr && !isspace(*sqlstr)) {
                     ++sqlstr;
                 }
                 *sqlstr = 0;
@@ -2132,14 +2132,6 @@ int process_set_commands(struct sqlclntstate *clnt, CDB2SQLQUERY *sql_query)
                     appdata->send_intrans_response = 0;
                 } else {
                     appdata->send_intrans_response = -1;
-                }
-            } else if (strncasecmp(sqlstr, "admin", 5) == 0) {
-                sqlstr += 7;
-                sqlstr = skipws(sqlstr);
-                if (strncasecmp(sqlstr, "off", 3) == 0) {
-                    clnt->admin = 0;
-                } else {
-                    clnt->admin = 1;
                 }
             } else if (strncasecmp(sqlstr, "querylimit", 10) == 0) {
                 rc = handle_set_querylimits(sqlstr, clnt);

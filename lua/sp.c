@@ -4106,6 +4106,7 @@ static void reset_clnt_after_sp(struct sqlclntstate *clnt,
     clnt->recover_ddlk_fail = NULL;
     clnt->dohsql_disable = saved_dohsql_disable;
     clnt->osql_max_trans = saved_osql_max_trans;
+    clnt->current_user.bypass_auth = 0;
 }
 
 static int db_udf_error(Lua L)
@@ -6497,7 +6498,7 @@ static int push_args(const char **argstr, struct sqlclntstate *clnt, char **err,
     if (rc != arg_end) {
         *err = malloc(64);
         if (arg.type == arg_param) {
-            snprintf0(*err, 60, "Bad parameter:%s type:%d", arg.buf + 1, rc);
+            snprintf0(*err, 60, "bad parameter name:%s pos:%d type:%d", arg.buf + 1, argcnt, rc);
         } else {
             if (snprintf0(*err, 60, "bad argument -> %s", msg) >= 60) {
                 strcat(*err, "...");
@@ -7247,7 +7248,7 @@ static int exec_procedure_int(struct sqlthdstate *thd,
 
     if (IS_SYS(spname)) init_sys_funcs(L);
 
-    if (trigger || consumer)
+    if (trigger)
         clnt->current_user.bypass_auth = 1;
 
     struct sql_thread *sqlthd = pthread_getspecific(query_info_key);
@@ -7256,9 +7257,23 @@ static int exec_procedure_int(struct sqlthdstate *thd,
     snprintf(spfunc, sizeof(spfunc), "%s()", spname);
 
     if (access_control_check_sql_read(NULL, sqlthd, spfunc)) {
-        (*err) = strdup("Read access denied for the stored procedure");
-        return SQLITE_ACCESS;
+        if (consumer && gbl_consumer_auth_warnonly) {
+            static int logged = 0;
+            if (!logged) {
+                logged = 1;
+                logmsg(LOGMSG_WARN,
+                       "Read access would be denied for consumer stored procedure '%s', "
+                       "set consumer_auth_warnonly to off to enforce\n",
+                       spname);
+            }
+        } else {
+            (*err) = strdup("Read access denied for the stored procedure");
+            return SQLITE_ACCESS;
+        }
     }
+
+    if (consumer)
+        clnt->current_user.bypass_auth = 1;
 
     if (gbl_is_physical_replicant && consumer) {
         rc = -3;

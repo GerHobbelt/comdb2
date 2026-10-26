@@ -268,6 +268,9 @@ static int cdb2_donate_unused_connections_set_from_env = 0;
 /* Fix last set repeat, disable if this breaks anything */
 static int disable_fix_last_set = 0;
 static int cdb2_disable_fix_last_set_set_from_env = 0;
+/* Error when SET is called inside a transaction */
+static int set_in_trans_error = 0; // some clients might be doing this. Don't break their programs
+static int cdb2_set_in_trans_error_set_from_env = 0;
 
 /* Skip dbinfo query if sockpool provides connection */
 static int get_dbinfo = 0;
@@ -813,18 +816,24 @@ void reset_once(void)
 }
 #endif
 
-static void do_init_once(void)
+static void do_init_once(int acquire_lock)
 {
     if (!init_once_has_run) {
-        srandom(time(0));
-        local_connection_cache_owner_pid = _PID = getpid();
-        _MACHINE_ID = gethostid();
-        _ARGV0 = cdb2_getargv0();
-        pthread_atfork(atfork_prepare, atfork_me, atfork_child);
-        TAILQ_INIT(&local_connection_cache);
-        TAILQ_INIT(&free_local_connection_cache);
-        process_env_vars();
-        init_once_has_run = 1;
+        if (acquire_lock)
+            pthread_mutex_lock(&cdb2_cfg_lock);
+        if (!init_once_has_run) {
+            srandom(time(0));
+            local_connection_cache_owner_pid = _PID = getpid();
+            _MACHINE_ID = gethostid();
+            _ARGV0 = cdb2_getargv0();
+            pthread_atfork(atfork_prepare, atfork_me, atfork_child);
+            TAILQ_INIT(&local_connection_cache);
+            TAILQ_INIT(&free_local_connection_cache);
+            process_env_vars();
+            init_once_has_run = 1;
+        }
+        if (acquire_lock)
+            pthread_mutex_unlock(&cdb2_cfg_lock);
     }
 }
 
@@ -1447,7 +1456,7 @@ void cdb2_hndl_set_max_retries(cdb2_hndl_tp *hndl, int max_retries)
 void cdb2_set_comdb2db_config(char *cfg_file)
 {
     pthread_mutex_lock(&cdb2_cfg_lock);
-    do_init_once();
+    do_init_once(0);
     LOG_CALL("%s(\"%s\")\n", __func__, cfg_file);
     memset(CDB2DBCONFIG_NOBBENV, 0, sizeof(CDB2DBCONFIG_NOBBENV) /* 512 */);
     if (cfg_file != NULL) {
@@ -1462,7 +1471,7 @@ void cdb2_set_comdb2db_info(char *cfg_info)
     LOG_CALL("%s(\"%s\")\n", __func__, cfg_info);
     int len;
     pthread_mutex_lock(&cdb2_cfg_lock);
-    do_init_once();
+    do_init_once(0);
     if (CDB2DBCONFIG_BUF != NULL) {
         free(CDB2DBCONFIG_BUF);
         CDB2DBCONFIG_BUF = NULL;
@@ -1620,6 +1629,8 @@ static void read_comdb2db_environment_cfg(cdb2_hndl_tp *hndl, const char *comdb2
                                    &cdb2_donate_unused_connections_set_from_env);
         process_env_var_str_on_off("COMDB2_FEATURE_DISABLE_FIX_LAST_SET", &disable_fix_last_set,
                                    &cdb2_disable_fix_last_set_set_from_env);
+        process_env_var_str_on_off("COMDB2_FEATURE_SET_IN_TRANS_ERROR", &set_in_trans_error,
+                                   &cdb2_set_in_trans_error_set_from_env);
         process_env_var_str_on_off("COMDB2_FEATURE_USE_FTRUNCATE", &cdb2_use_ftruncate,
                                    &cdb2_use_ftruncate_set_from_env);
         process_env_var_str("COMDB2_CONFIG_ROOM", (char *)&cdb2_machine_room, sizeof(cdb2_machine_room),
@@ -1834,6 +1845,10 @@ static void read_comdb2db_cfg(cdb2_hndl_tp *hndl, COMDB2BUF *s, const char *comd
             } else if (!cdb2_disable_fix_last_set_set_from_env && (strcasecmp("disable_fix_last_set", tok) == 0)) {
                 tok = strtok_r(NULL, " =:,", &last);
                 disable_fix_last_set = value_on_off(tok, &err);
+            } else if (!cdb2_set_in_trans_error_set_from_env && (strcasecmp("set_in_trans_error", tok) == 0)) {
+                tok = strtok_r(NULL, " =:,", &last);
+                if (tok)
+                    set_in_trans_error = value_on_off(tok, &err);
             } else if (!cdb2_use_ftruncate_set_from_env && (strcasecmp("use_ftruncate", tok) == 0)) {
                 tok = strtok_r(NULL, " =:,", &last);
                 if (tok)
@@ -2180,7 +2195,10 @@ static int cdb2_dbinfo_query(cdb2_hndl_tp *hndl, const char *type, const char *d
                              int *num_valid_hosts, int *num_valid_sameroom_hosts);
 static int get_config_file(const char *dbname, char *f, size_t s, int use_pkg_path)
 {
-    char *root = getenv("COMDB2_ROOT");
+    char *root = NULL;
+#if defined(CDB2API_TEST) || defined(CDB2API_SERVER)
+    root = getenv("COMDB2_ROOT");
+#endif
 
     /* `dbname' is NULL if we're only reading defaults from comdb2db.cfg.
        Formatting a NULL pointer with %s specifier is undefined behavior,
@@ -2513,9 +2531,7 @@ static int open_sockpool_ll(void)
     const char *ptr;
     size_t bytesleft;
 
-    pthread_mutex_lock(&cdb2_cfg_lock);
-    do_init_once();
-    pthread_mutex_unlock(&cdb2_cfg_lock);
+    do_init_once(1);
 
     fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd == -1) {
@@ -4327,6 +4343,7 @@ static int cdb2_convert_error_code(int rc)
 
 static void clear_responses(cdb2_hndl_tp *hndl)
 {
+    free_raw_response(hndl);
     if (hndl->lastresponse) {
         cdb2__sqlresponse__free_unpacked(hndl->lastresponse, hndl->allocator);
         if (hndl->protobuf_size)
@@ -4614,7 +4631,7 @@ static int cdb2_send_query(cdb2_hndl_tp *hndl, cdb2_hndl_tp *event_hndl, COMDB2B
         cinfo.pid = _PID;
         cinfo.th_id = (uint64_t)pthread_self();
         cinfo.host_id = cdb2_hostid();
-        cinfo.argv0 = _ARGV0;
+        cinfo.argv0 = (hndl && hndl->argv0_override) ? hndl->argv0_override : _ARGV0;
         cinfo.api_driver_name = api_driver_name;
         cinfo.api_driver_version = api_driver_version;
         sqlquery.client_info = &cinfo;
@@ -4719,10 +4736,10 @@ static int cdb2_send_query(cdb2_hndl_tp *hndl, cdb2_hndl_tp *event_hndl, COMDB2B
         features[n_features++] = CDB2_CLIENT_FEATURES__ALLOW_MASTER_EXEC;
     }
 
-    if (hndl && hndl->cnonce.len > 0) { /* Have a query id associated with each transaction/query */
+    if (hndl && hndl->cnonce[0]) { /* Have a query id associated with each transaction/query */
         sqlquery.has_cnonce = 1;
-        sqlquery.cnonce.data = (uint8_t *)hndl->cnonce.str;
-        sqlquery.cnonce.len = hndl->cnonce.len;
+        sqlquery.cnonce.data = (uint8_t *)hndl->cnonce;
+        sqlquery.cnonce.len = strlen(hndl->cnonce);
     }
 
     CDB2SQLQUERY__Snapshotinfo snapshotinfo;
@@ -4779,24 +4796,15 @@ static int cdb2_send_query(cdb2_hndl_tp *hndl, cdb2_hndl_tp *event_hndl, COMDB2B
     if (rc != len)
         debugprint("cdb2buf_write rc = %d (len = %d)\n", rc, len);
 
-    struct timeval start;
-    if (check_hb_on_blocked_write)
-        gettimeofday(&start, NULL);
+    // Always enable for chunk transactions
+    int check_hb_on_blocked_write_final = (check_hb_on_blocked_write || (hndl && hndl->is_chunk != CHUNK_NO));
+    int timeout_error = 0;
+    rc = cdb2buf_flush_chk_timeout(sb, &timeout_error);
 
-    rc = cdb2buf_flush(sb);
-
-    if (check_hb_on_blocked_write && rc < 0) {
-        // Failed writing to server. Don't know if cdb2buf_flush failed due to
-        // a timeout. Make a best effort guess:
-        struct timeval end;
-        gettimeofday(&end, NULL);
-        int64_t end_us = end.tv_sec * 1000000 + end.tv_usec;
-        int64_t start_us = start.tv_sec * 1000000 + start.tv_usec;
-        int64_t elapsed_us = end_us - start_us;
-        if (!is_begin && hndl && !hndl->is_read && hndl->in_trans && hndl->socket_timeout &&
-            elapsed_us >= (hndl->socket_timeout * 1000)) {
-            rc = wait_for_write(sb, hndl, event_hndl);
-        }
+    // Failed writing to server due to a timeout
+    if (check_hb_on_blocked_write_final && timeout_error && !is_begin && hndl && !hndl->is_read && hndl->in_trans &&
+        hndl->socket_timeout) {
+        rc = wait_for_write(sb, hndl, event_hndl);
     }
 
     if (rc < 0) {
@@ -4866,22 +4874,20 @@ static int is_retryable(int err_val)
 static int retry_queries_and_skip(cdb2_hndl_tp *hndl, int num_retry,
                                   int skip_nrows);
 
-#define PRINT_AND_RETURN(rcode)                                                \
-    do {                                                                       \
-        debugprint("%s: cnonce '%s' [%d][%d] "                                 \
-                   "returning %d\n",                                           \
-                   rcode == 0 ? "" : "XXX ", hndl->cnonce.str,                 \
-                   hndl->snapshot_file, hndl->snapshot_offset, rcode);         \
-        return (rcode);                                                        \
+#define PRINT_AND_RETURN(rcode)                                                                                        \
+    do {                                                                                                               \
+        debugprint("%s: cnonce '%s' [%d][%d] "                                                                         \
+                   "returning %d\n",                                                                                   \
+                   rcode == 0 ? "" : "XXX ", hndl->cnonce, hndl->snapshot_file, hndl->snapshot_offset, rcode);         \
+        return (rcode);                                                                                                \
     } while (0)
 
-#define PRINT_AND_RETURN_OK(rcode)                                             \
-    do {                                                                       \
-        debugprint("cnonce '%s' [%d][%d] "                                     \
-                   "returning %d\n",                                           \
-                   hndl->cnonce.str, hndl->snapshot_file,                      \
-                   hndl->snapshot_offset, rcode);                              \
-        return (rcode);                                                        \
+#define PRINT_AND_RETURN_OK(rcode)                                                                                     \
+    do {                                                                                                               \
+        debugprint("cnonce '%s' [%d][%d] "                                                                             \
+                   "returning %d\n",                                                                                   \
+                   hndl->cnonce, hndl->snapshot_file, hndl->snapshot_offset, rcode);                                   \
+        return (rcode);                                                                                                \
     } while (0)
 
 static int cdb2_next_record_int(cdb2_hndl_tp *hndl, int shouldretry)
@@ -5193,6 +5199,14 @@ int cdb2_close(cdb2_hndl_tp *hndl)
     if (!hndl)
         return 0;
 
+    if (hndl->id_blob_owned && hndl->id_blob) {
+        free(hndl->id_blob->principal);
+        free(hndl->id_blob->data.data);
+        free(hndl->id_blob);
+        hndl->id_blob = NULL;
+        hndl->id_blob_owned = 0;
+    }
+
     if (hndl->stmt_types) {
         free(hndl->stmt_types);
         hndl->stmt_types = NULL;
@@ -5247,6 +5261,7 @@ int cdb2_close(cdb2_hndl_tp *hndl)
 
     cdb2_clearbindings(hndl);
     free_query_list_on_handle(hndl);
+    free(hndl->argv0_override);
     free(hndl->sslpath);
     free(hndl->cert);
     free(hndl->key);
@@ -5271,69 +5286,13 @@ int cdb2_close(cdb2_hndl_tp *hndl)
     return rc;
 }
 
-static int next_cnonce(cdb2_hndl_tp *hndl)
+void next_cnonce(cdb2_hndl_tp *hndl)
 {
-    /* 1. Get the current epoch in microseconds.
-       2. If the epoch is equal to the time embedded in `seq',
-          increment the sequence number. If the sequence number wraps
-          around 0, return an error.
-       3. If the epoch is greater than the time embedded in `seq',
-          3.1 If the embedded time is 0, which means this is the 1st time
-              a cnonce is generated, initialze `hostid', `pid' and `hndl'.
-          embed the epoch to `seq' and reset the sequence number to 0.
-       4. Otherwise, return an error. */
-
-    int rc;
+    do_init_once(1);
     struct timeval tv;
-    uint64_t cnt, seq, tm, now;
-    cnonce_t *c;
-
-    static char hex[] = "0123456789abcdef";
-    char *in, *out, *end;
-
-    rc = gettimeofday(&tv, NULL);
-    if (rc != 0)
-        return rc;
-    c = &hndl->cnonce;
-    seq = c->seq;
-    tm = (seq & TIME_MASK) >> CNT_BITS;
-    now = tv.tv_sec * 1000000 + tv.tv_usec;
-    if (now == tm) {
-        cnt = ((seq & CNT_MASK) + 1) & CNT_MASK;
-        if (cnt == 0) {
-            snprintf(hndl->errstr, sizeof(hndl->errstr),
-                     "Transaction rate too high.");
-            rc = E2BIG;
-        } else {
-            c->seq = (seq & TIME_MASK) | cnt;
-        }
-    } else if (now > tm) {
-        if (tm == 0) {
-            c->hostid = _MACHINE_ID;
-            c->pid = _PID;
-            c->hndl = hndl;
-            c->ofs = sprintf(c->str, CNONCE_STR_FMT, c->hostid, c->pid,
-                             (unsigned long long)c->hndl);
-        }
-        c->seq = (now << CNT_BITS);
-    } else {
-        rc = EINVAL;
-    }
-
-    if (rc == 0) {
-        in = (char *)&c->seq;
-        end = in + sizeof(c->seq);
-        out = c->str + c->ofs;
-
-        while (in != end) {
-            char i = *(in++);
-            *(out++) = hex[(i & 0xf0) >> 4];
-            *(out++) = hex[i & 0x0f];
-        }
-        *out = 0;
-        c->len = out - c->str;
-    }
-    return rc;
+    gettimeofday(&tv, NULL);
+    sprintf(hndl->cnonce, "%d-%d-%lld-%d", _MACHINE_ID, _PID, (long long)tv.tv_usec, cdb2_random_int());
+    return;
 }
 
 struct cdb2_stmt_types {
@@ -5888,7 +5847,7 @@ static int process_set_stmt_return_types(cdb2_hndl_tp *hndl, const char *sql)
 static int process_set_command(cdb2_hndl_tp *hndl, const char *sql)
 {
     hndl->is_set = 1;
-    if (hndl->in_trans) {
+    if (set_in_trans_error && hndl->in_trans) {
         sprintf(hndl->errstr, "Can't run set query inside transaction.");
         hndl->error_in_trans = CDB2ERR_BADREQ;
         hndl->client_side_error = 1;
@@ -6173,8 +6132,7 @@ static int cdb2_run_statement_typed_int(cdb2_hndl_tp *hndl, const char *sql, int
 
     if (!hndl->in_trans) { /* only one cnonce for a transaction. */
         clear_snapshot_info(hndl, __LINE__);
-        if ((rc = next_cnonce(hndl)) != 0)
-            PRINT_AND_RETURN(rc);
+        next_cnonce(hndl);
     }
     hndl->retry_all = 1;
     int run_last = 1;
@@ -6998,7 +6956,7 @@ const char *cdb2_cnonce(cdb2_hndl_tp *hndl)
     if (hndl->fdb_hndl)
         hndl = hndl->fdb_hndl;
 
-    return hndl->cnonce.str;
+    return hndl->cnonce;
 }
 #endif
 
@@ -7246,7 +7204,7 @@ int cdb2_bind_array(cdb2_hndl_tp *hndl, const char *name, cdb2_coltype type, con
     bindval->varname = (char *)name;
     LOG_CALL("%s(%p, \"%s\", %zu, %s, %p, %zu) = 0\n", __func__, hndl, name, count, cdb2_type_str(type), varaddr,
              typelen);
-    return rc;    
+    return rc;
 }
 
 int cdb2_bind_array_index(cdb2_hndl_tp *hndl, int index, cdb2_coltype type, const void *varaddr, size_t count, size_t typelen)
@@ -8785,6 +8743,28 @@ void cdb2_setIdentityBlob(cdb2_hndl_tp *hndl, void *id)
 {
     hndl->id_blob = (CDB2SQLQUERY__IdentityBlob *)id;
 }
+
+void cdb2_set_argv0(cdb2_hndl_tp *hndl, const char *argv0)
+{
+    free(hndl->argv0_override);
+    hndl->argv0_override = argv0 ? strdup(argv0) : NULL;
+}
+
+void cdb2_setDbIdentityBlob(cdb2_hndl_tp *hndl)
+{
+    if (!iam_identity || !identity_cb)
+        return;
+    int flags = 0;
+    if (cdb2_use_optional_identity)
+        flags |= CDB2_USE_OPTIONAL_IDENTITY;
+    if (cdb2_non_threaded_identity)
+        flags |= CDB2_NON_THREADED_IDENTITY;
+    CDB2SQLQUERY__IdentityBlob *id_blob = identity_cb->getIdentity(hndl, flags);
+    if (id_blob && id_blob->data.data) {
+        hndl->id_blob = id_blob;
+        hndl->id_blob_owned = 1;
+    }
+}
 #endif
 
 static cdb2_ssl_sess *cdb2_get_ssl_sessions(cdb2_hndl_tp *hndl)
@@ -8884,9 +8864,7 @@ int cdb2_open(cdb2_hndl_tp **handle, const char *dbname, const char *type,
     void *callbackrc;
     cdb2_event *e = NULL;
 
-    pthread_mutex_lock(&cdb2_cfg_lock);
-    do_init_once();
-    pthread_mutex_unlock(&cdb2_cfg_lock);
+    do_init_once(1);
 
     *handle = hndl = calloc(1, sizeof(cdb2_hndl_tp));
     TAILQ_INIT(&hndl->queries);

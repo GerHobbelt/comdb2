@@ -65,7 +65,6 @@ extern struct dbenv *thedb;
 extern pthread_mutex_t csc2_subsystem_mtx;
 
 char gbl_ondisk_ver[] = ".ONDISK.VER.";
-char gbl_ondisk_ver_fmt[] = ".ONDISK.VER.%d";
 const int gbl_ondisk_ver_len = sizeof ".ONDISK.VER.255xx";
 
 int _dbg_tags = 0;
@@ -6269,6 +6268,11 @@ static struct schema *create_version_schema(char *csc2, int version,
     struct errstat err = {0};
 
     Pthread_mutex_lock(&csc2_subsystem_mtx);
+
+    if (version < 0 || version > 255) {
+        logmsg(LOGMSG_ERROR, "%s: out of range table version:%d\n", __func__, version);
+        goto done;
+    }
 
     ver_db = create_new_dbtable(
         thedb, NULL, csc2, 0 /* no altname */, 0 /* fake dbnum */,

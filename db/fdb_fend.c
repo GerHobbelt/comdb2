@@ -87,6 +87,10 @@ int gbl_fdb_io_error_retries_phase_2_poll = 100;
 int gbl_fdb_auth_enabled = 1;
 int gbl_fdb_remsql_cdb2api = 1;
 int gbl_fdb_emulate_old = 0;
+int gbl_fdb_watchdog_debug = 0;         /* keep fdbs mutex blocked for this many seconds for watchdog testing */
+int gbl_fdb_watchdog_alerts = 0;        /* keep count of how many alerts were generated */
+int gbl_fdb_watchdog_secs = 60;         /* run watched every this number of seconds */
+int gbl_fdb_watchdog_latency_secs = 59; /* alert if ping takes longer */
 
 struct fdb_tbl;
 struct fdb;
@@ -565,6 +569,15 @@ static fdb_t *_new_fdb(const char *dbname, int *created, enum mach_class class, 
 
     Pthread_mutex_lock(&fdbs.arr_mtx);
 
+    if (gbl_fdb_watchdog_debug > 0) {
+        /* tick individual seconds so we detect a tunable reset */
+        int cntr = 0;
+        while (cntr < gbl_fdb_watchdog_debug) {
+            poll(NULL, 0, 1000); /* one second */
+            cntr++;
+        }
+    }
+
     /* there is no more exclusive long term lock for fdb, only read lock
      * we are using the exclusive mutex to progress the dlock1 test
      */
@@ -961,7 +974,7 @@ static int _add_table_and_stats_fdb(sqlclntstate *clnt, sqlite3InitInfo *init, f
     Pthread_mutex_lock(&fdb->tables_mtx);
 
     /* we have retrieved that table and its version; use that here instead of remote_version
-     * to check for the corner case when someone already added the table, and it is 
+     * to check for the corner case when someone already added the table, and it is
      * already stale
      */
     fdb_tbl_t *remtbl = _table_exists_and_not_stale(fdb, table_name, version, tbl->version);
@@ -1633,6 +1646,9 @@ char *fdb_sqlexplain_get_name(struct sqlclntstate *clnt, int rootpage)
 {
     fdb_tbl_ent_t *ent;
     char tmp[1024];
+
+    if (rootpage == RTPAGE_SQLITE_MASTER)
+        return strdup("sqlite_master");
 
     ent = fdb_clnt_cache_get_ent(clnt, rootpage);
 
@@ -2349,6 +2365,7 @@ cdb2_hndl_tp* fdb_connect(const char *dbname, enum mach_class inclass, int local
         return NULL;
     }
 
+    cdb2_set_argv0(hndl, gbl_dbname);
     cdb2_register_retry_callback(hndl, &fdb_retry_callback);
 
     return hndl;
@@ -4135,6 +4152,8 @@ void fdb_client_set_identityBlob(sqlclntstate *clnt, cdb2_hndl_tp *hndl)
     if (gbl_fdb_auth_enabled && externalComdb2getAuthIdBlob &&
         ((clnt->authdata = get_authdata(clnt)) != NULL)) {
         cdb2_setIdentityBlob(hndl, externalComdb2getAuthIdBlob(clnt->authdata));
+    } else if (clnt->use_db_identity) {
+        cdb2_setDbIdentityBlob(hndl);
     }
 }
 
@@ -4405,16 +4424,6 @@ char *fdb_get_alias(const char **p_tablename)
 }
 
 void fdb_stat_alias(void) { dump_alias_info(); }
-
-/**
-* This function will check some critical regions
-* hanging if something is wrong
-*
-*/
-void fdb_sanity_check(void)
-{
-    /* hook for future watcher enabled checks and stats */
-}
 
 /**
  * Check access control for this cursor
@@ -6823,4 +6832,97 @@ int fdb_is_sqlite_stat(sqlclntstate *clnt, int rootpage)
         return 1;
 
     return strncasecmp(ent->tbl->name, "sqlite_stat", strlen("sqlite_stat")) == 0;
+}
+
+static int _run_ping(char *query)
+{
+    struct sqlclntstate clnt;
+    int rc;
+    start_internal_sql_clnt(&clnt);
+    clnt.dbtran.mode = TRANLEVEL_SOSQL;
+    clnt.admin = 1;
+    clnt.skip_eventlog = 1;
+    clnt.use_db_identity = 1;
+    rc = run_internal_sql_clnt(&clnt, query);
+    end_internal_sql_clnt(&clnt);
+    return rc;
+}
+
+/* we have read livelock on this fdb */
+int _ping_fdb(fdb_t *fdb)
+{
+    char *query;
+    char dbname[256];
+    int rc;
+
+    if (fdb->local) {
+        snprintf(dbname, sizeof(dbname), "LOCAL_%s", fdb->dbname);
+    } else if (fdb->class_override) {
+        snprintf(dbname, sizeof(dbname), "%s_%s", mach_class_class2tier(fdb->class), fdb->dbname);
+    } else {
+        snprintf(dbname, sizeof(dbname), "%s", fdb->dbname);
+    }
+    query = sqlite3_mprintf("select 1 from \"%w\".sqlite_master limit 1", dbname);
+
+    rc = _run_ping(query);
+    if (rc) {
+        logmsg(LOGMSG_ERROR, "Failed to ping fdb %s rc %d\n", fdb->dbname, rc);
+    }
+
+    sqlite3_free(query);
+
+    return rc;
+}
+
+void _alert_maybe(const char *dbname, unsigned long long start_rpc, unsigned long long end_rpc)
+{
+    if (end_rpc - start_rpc > gbl_fdb_watchdog_latency_secs * 1000) {
+        logmsg(LOGMSG_ERROR, "Fdb %s watcher ping takes too long time %lld > %d\n", dbname, end_rpc - start_rpc,
+               gbl_fdb_watchdog_latency_secs * 1000);
+        gbl_fdb_watchdog_alerts++;
+    }
+}
+
+/* the watchdog will run every gbl_fdb_watchdog_secs seconds
+ * and it will connect to the first table of each fdb
+ * it is run from watcher thread and detect cases when access
+ * is blocked
+ *
+ */
+void fdb_watchdog(void)
+{
+    fdb_t *fdb = NULL;
+    int i = 0;
+    unsigned long long start_rpc;
+    unsigned long long end_rpc;
+
+    start_rpc = osql_log_time();
+    Pthread_mutex_lock(&fdbs.arr_mtx);
+    end_rpc = osql_log_time();
+    _alert_maybe("fdbs_mtx", start_rpc, end_rpc);
+
+    for (i = 0; i < fdbs.nused; i++) {
+        fdb = fdbs.arr[i];
+        Pthread_rwlock_rdlock(&fdb->inuse_rwlock); /* fdb live lock */
+        Pthread_mutex_unlock(&fdbs.arr_mtx);
+
+        start_rpc = osql_log_time();
+
+        /* ping the remote fdb */
+        _ping_fdb(fdb);
+
+        end_rpc = osql_log_time();
+
+        _alert_maybe(fdb->dbname, start_rpc, end_rpc);
+
+        start_rpc = osql_log_time();
+        Pthread_mutex_lock(&fdbs.arr_mtx);
+        end_rpc = osql_log_time();
+        _alert_maybe("fdbs_mtx", start_rpc, end_rpc);
+        Pthread_rwlock_unlock(&fdb->inuse_rwlock);
+        /* note, at this point fdbs can move around in the array
+         * it is ok to ping twice or skip an fdb if we drop some fdb entries
+         */
+    }
+    Pthread_mutex_unlock(&fdbs.arr_mtx);
 }

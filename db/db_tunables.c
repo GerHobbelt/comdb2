@@ -107,6 +107,10 @@ extern int gbl_exit_alarm_sec;
 extern int gbl_fdb_default_ver;
 extern int gbl_fdb_track;
 extern int gbl_fdb_track_hints;
+extern int gbl_fdb_watchdog_secs;
+extern int gbl_fdb_watchdog_latency_secs;
+extern int gbl_fdb_watchdog_debug;
+extern int gbl_fdb_watchdog_alerts;
 extern int gbl_forbid_ulonglong;
 extern int gbl_force_highslot;
 extern int gbl_fdb_allow_cross_classes;
@@ -127,6 +131,7 @@ extern int gbl_debug_blkseq_race;
 extern int gbl_debug_stat4dump_loop;
 extern int gbl_master_swing_osql_verbose;
 extern int gbl_master_swing_sock_restart_sleep;
+extern int gbl_max_key_size_new;
 extern int gbl_max_lua_instructions;
 extern int gbl_max_sqlcache;
 extern int __gbl_max_mpalloc_sleeptime;
@@ -238,6 +243,8 @@ extern int gbl_sql_logfill_stats;
 extern int gbl_sql_logfill_dedicated_apply_thread;
 extern int gbl_sql_logfill_lookahead_records;
 extern int gbl_sql_logfill_next_timeout;
+extern int gbl_sql_logfill_autodisable_threshold;
+extern int gbl_sql_logfill_auto_disabled;
 extern int gbl_dedup_rep_all_reqs;
 extern int gbl_apply_queue_memory;
 extern int gbl_inmem_repdb;
@@ -396,6 +403,7 @@ extern int gbl_noleader_retry_poll_ms;
 extern char *gbl_iam_dbname;
 extern char *gbl_iam_base_bri;
 extern char *gbl_iam_metrics_namespace;
+extern int gbl_uses_externalauth;
 
 /* util/ctrace.c */
 extern int nlogs;
@@ -601,6 +609,7 @@ extern int gbl_partition_sc_reorder;
 extern int gbl_retro_tpt;
 extern int gbl_retro_tpt_verbose;
 extern int gbl_retro_tpt_start;
+extern int gbl_legacy_tpt;
 extern int gbl_dohsql_joins;
 extern int gbl_altersc_latency;
 extern int gbl_altersc_delay_usec;
@@ -1268,6 +1277,26 @@ static int file_copier_update(void *context, void *value)
 }
 
 static int iam_metrics_namespace_update(void *context, void *value)
+{
+    comdb2_tunable *tunable = (comdb2_tunable *)context;
+    *(char **)tunable->var = intern((char *)value);
+    return 0;
+}
+
+static int iam_base_bri_verify(void *context, void *value)
+{
+    if (gbl_iam_base_bri != NULL) {
+        logmsg(LOGMSG_ERROR, "iam_base_bri is already set, cannot change at runtime\n");
+        return 1;
+    }
+    if (gbl_ready && gbl_uses_externalauth) {
+        logmsg(LOGMSG_ERROR, "iam_base_bri cannot be set while externalauth is enabled\n");
+        return 1;
+    }
+    return 0;
+}
+
+static int iam_base_bri_update(void *context, void *value)
 {
     comdb2_tunable *tunable = (comdb2_tunable *)context;
     *(char **)tunable->var = intern((char *)value);

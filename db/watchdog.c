@@ -94,12 +94,9 @@ static void watchdogauth(void) {
     struct sqlclntstate clnt;
     start_internal_sql_clnt(&clnt);
     clnt.admin = 0;
-    clnt.argv0 = "auth_watchdog";
-    clnt.conninfo.pid = getpid();
     clnt.current_user.bypass_auth = 0;
     if(gbl_uses_externalauth)
         check_user_password(&clnt);
-    clnt.argv0 = NULL;
     end_internal_sql_clnt(&clnt);
 }
 
@@ -109,6 +106,7 @@ static void watchdogsql(void)
     start_internal_sql_clnt(&clnt);
     clnt.dbtran.mode = TRANLEVEL_SOSQL;
     clnt.admin = 1;
+    clnt.current_user.bypass_auth = 1;
     clnt.skip_eventlog = 1;
     run_internal_sql_clnt(&clnt, "select 1");
     end_internal_sql_clnt(&clnt);
@@ -181,9 +179,6 @@ static void *watchdog_thread(void *arg)
                 its_bad = 1;
             }
 
-            /* simple test to check a few fdb */
-            fdb_sanity_check();
-
             /* find out if we're trying to stop threads */
             LOCK(&stop_thds_time_lk) { stop_thds_time = gbl_stop_thds_time; }
             UNLOCK(&stop_thds_time_lk);
@@ -207,9 +202,9 @@ static void *watchdog_thread(void *arg)
                  * replication
                  * and we read from a non-master, so no point trying. */
 
-                backend_thread_event(thedb, COMDB2_THR_EVENT_START_RDONLY);
+                backend_thread_event(thedb, COMDB2_THR_EVENT_START);
                 coherent = bdb_am_i_coherent(thedb->bdb_env);
-                backend_thread_event(thedb, COMDB2_THR_EVENT_DONE_RDONLY);
+                backend_thread_event(thedb, COMDB2_THR_EVENT_DONE);
 
 /* i dont know why this seems to fail sometimes with -4.
    disabling for now. */
@@ -397,6 +392,10 @@ static void *watchdog_thread(void *arg)
         reqlog_log_all_longreqs();
 
         sc_alter_latency(counter);
+
+        if (gbl_fdb_watchdog_secs && (counter % gbl_fdb_watchdog_secs == 0)) {
+            fdb_watchdog();
+        }
 
         /* we use counter to downsample the run events for lower frequence
            tasks, like deadlock detector */

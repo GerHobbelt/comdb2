@@ -281,8 +281,7 @@ static int pselectv_callback(void *arg, const char *tablename, int tableversion,
     if ((rc = ix_check_genid_wl(iq, trans, genid, &bdberr)) != 0) {
         if (rc != 1) {
             unsigned long long lclgenid = bdb_genid_to_host_order(genid);
-            if ((bdberr == 0 && rc == 0) ||
-                (bdberr == IX_PASTEOF && rc == -1)) {
+            if ((bdberr == 0 && rc == 0) || (bdberr == IX_PASTEOF && rc == -1) || (bdberr == IX_EMPTY && rc == -1)) {
                 err->ixnum = -1;
                 err->errcode = ERR_CONSTR;
                 ctrace("constraints error, no genid %llx (%llu)\n", lclgenid,
@@ -1262,6 +1261,7 @@ static void osql_cache_selectv(blocksql_tran_t *tran, char *rpl, int type)
                        p_buf + sizeof(fnd.genid));
         assert(tran->tablename);
         fnd.tablename = tran->tablename;
+        fnd.tableversion = tran->tableversion;
         if (hash_find(tran->selectv_genids, &fnd) == NULL) {
             sgenid = (selectv_genid_t *)calloc(sizeof(*sgenid), 1);
             sgenid->genid = fnd.genid;
@@ -1422,8 +1422,9 @@ int bplog_schemachange(struct ireq *iq)
     /* save the SCHEMA_CHANGES object in LLMETA to be able to resume */
     rc = osql_sess_save_sc_list(iq->sorese);
     if (rc) {
-        logmsg(LOGMSG_ERROR, "%s failed to save sc list rc %d\n", __func__, rc);
-        return -1;
+        logmsg(LOGMSG_ERROR, "%s failed to save sc list rc %d %s\n", __func__, rc, iq->sorese->xerr.errstr);
+        reqerrstr(iq, ERR_SC, "%s", iq->sorese->xerr.errstr);
+        return ERR_SC;
     }
 
     rc = bplog_schemachange_run(iq, iq->sorese->uuid, &iq->sorese->scs);
@@ -1458,7 +1459,7 @@ int get_schema_change_txns(struct ireq *iq, tran_type **logi,
 void *resume_sc_multiddl_txn_finalize(void *p)
 {
     comdb2_name_thread(__func__);
-    bdb_thread_event(thedb->bdb_env, BDBTHR_EVENT_START_RDWR);
+    bdb_thread_event(thedb->bdb_env, BDBTHR_EVENT_START);
 
     struct ireq *iq = (struct ireq*)p;
     struct schema_change_type *sc;
@@ -1536,7 +1537,7 @@ void *resume_sc_multiddl_txn_finalize(void *p)
     iq->sc_logical_tran = NULL;
 
     osql_postcommit_handle(iq);
-    bdb_thread_event(thedb->bdb_env, BDBTHR_EVENT_DONE_RDWR);
+    bdb_thread_event(thedb->bdb_env, BDBTHR_EVENT_DONE);
 
     return NULL;
 
@@ -1559,7 +1560,7 @@ abort_sc:
     }
 
     osql_postabort_handle(iq);
-    bdb_thread_event(thedb->bdb_env, BDBTHR_EVENT_DONE_RDWR);
+    bdb_thread_event(thedb->bdb_env, BDBTHR_EVENT_DONE);
 
     return NULL;
 }
