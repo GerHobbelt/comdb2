@@ -147,6 +147,7 @@ typedef struct osqlstate {
     unsigned char last_fingerprint[FINGERPRINTSZ]; /* last fingerprint sent to
                                                       the master this session */
     int fingerprint_sent;                          /* set once we've sent an OSQL_FINGERPRINT */
+    int clientinfo_sent;                           /* set once we've sent an OSQL_CLIENTINFO */
     int sentops;             /* number of operations per statement */
     int tran_ops;            /* actual number of operations for a transaction */
     int replicant_numops; /* total num of ops sent by replicant to master which
@@ -159,6 +160,9 @@ typedef struct osqlstate {
 
     /* storage for shadow tables created by offloading */
     LISTC_T(struct shad_tbl) shadtbls;
+    /* next synthetic genid seq; shared by all shadtbls so a synthetic genid
+       is unique across tables (time partition triggers probe every shard) */
+    unsigned long long shadtbl_seq;
 
     /* storage for dbq's shadtbl */
     shadbq_t shadbq;
@@ -734,45 +738,6 @@ struct sqlclntstate {
                                   for races betweem sql thread created and
                                   other readers, like appsock */
 
-    /* Per-request snapshot of gbl_recover_deadlock_sync_dta, taken in
-       get_curtran so the non-SI lock-release gate, the pre-release sync, and
-       the deferred-seek skip all see one consistent value for the whole run
-       (immune to the tunable being toggled mid-query). */
-    int recover_deadlock_sync_dta;
-    /* Per-request snapshot of gbl_debug_recover_deadlock_skip_sync_dta (test
-       only): when set (and the feature above is on) the non-SI lock release
-       still happens but the pre-release sync and the deferred-seek skip are
-       suppressed, so the "Dta lookup lost the race" bug can be reproduced. */
-    int recover_deadlock_skip_sync_dta;
-    /* Page-lock-only release pacing (see cursor_move_postop).  A waiter that
-       is not page-lock bound -- typically a schema change wanting the table
-       write lock we retain -- stays present no matter how often we release, so
-       we rate-limit re-releases and bound how long we let it stall. */
-    int pagelock_release_last_ms;  /* when we last released page locks */
-    int pagelock_release_first_ms; /* when this waiter was first seen */
-    int dbg_pagelock_releases;     /* count, for trace/diagnostics */
-
-    /* Bumped by every sync_index_data_cursors() pass and stamped into the
-       cursors it captured, so the deferred-seek skip can tell "captured by the
-       release that just happened" from "feature is enabled".  Always >= 1 once
-       a sync has run, so an untouched cursor's 0 never matches. */
-    int sync_dta_generation;
-
-    /* Where this session last dropped its bdb locks.  Recorded in
-       recover_deadlock_flags_int(), which every release funnels through: the
-       release_locks()/release_pagelocks() macros via release_locks_int(), and
-       the half-dozen sites that call recover_deadlock*() directly.  Several
-       failures downstream (a blob or a row that vanished, a table that was
-       schema changed) are only explicable as a lost race against one of those
-       releases, and which one it was is the first thing you need; without it
-       the error names the reader, never the release that exposed it.
-       last_release_func points at a __func__ literal, so it outlives the call. */
-    const char *last_release_func;
-    int last_release_line;
-    uint32_t last_release_flags; /* RECOVER_DEADLOCK_* the release ran with */
-    int last_release_ms;         /* comdb2_time_epochms() at release */
-    int last_release_count;      /* how many releases so far this request */
-
     /* These are only valid while a query is in progress and will point into
      * the i/o thread's buf */
     pthread_mutex_t sql_lk;
@@ -1009,6 +974,7 @@ struct sqlclntstate {
     /* api driver information */
     char *api_driver_name;
     char *api_driver_version;
+    const char *internal_api_type; /* api_type reported by internal clnts */
 
     int translevel_changed;
     int admin;
@@ -1041,6 +1007,8 @@ struct sqlclntstate {
     int64_t netwaitus;
     enum connection_state state;
     pthread_mutex_t state_lk;
+    unsigned in_sql_evbuffers : 1; /* protected by state_lk */
+    unsigned in_active_count : 1;  /* included in active_connections; protected by state_lk */
     /* The node doesn't change.  The pid does as connections get donated.  We
      * latch both values here since conninfo is lost when connections are reset. */
     int last_pid;
@@ -1333,10 +1301,6 @@ struct BtCursor {
     void *query_preparer_data;
 
     int permissions; /* permissions for read/write access to table */
-    BtCursor *pCursorHintTableCursor;
-    /* sync_dta_generation of the pre-release sync that captured this cursor's
-       row, or 0 if none did.  Cleared by the skip that consumes it. */
-    int synced_at_generation;
 };
 
 struct sql_hist {
@@ -1380,11 +1344,16 @@ struct sql_thread {
     int crtshard;
     /* flag to signal that the sql engine should stop executing */
     int stop_this_statement;
+    /* sql thread this one was nested inside, restored by done_sql_thread */
+    struct sql_thread *prev_thd;
 };
 
 struct connection_info {
     char *host;
     int64_t connection_id;
+    /* Same value comdb2_locks.client_id carries for this connection's reads,
+     * so an 'R' lock can be joined back to here. */
+    int64_t client_id;
     int64_t pid;
     int64_t total_sql;
     int64_t sql_since_reset;
@@ -1415,6 +1384,9 @@ struct connection_info {
     char *uuid;
     int64_t is_canceled;
 };
+
+/* The 32-bit id comdb2_locks.client_id carries for this connection's reads */
+uint32_t sql_connection_client_id(const struct sqlclntstate *clnt);
 
 /* makes master swing verbose */
 extern int gbl_master_swing_osql_verbose;
@@ -1553,10 +1525,6 @@ int sqlite3LockStmtTables(sqlite3_stmt *pStmt);
 int sqlite3UnlockStmtTablesRemotes(struct sqlclntstate *clnt);
 void sql_remote_schema_changed(struct sqlclntstate *clnt, sqlite3_stmt *pStmt);
 int release_locks_on_emit_row(struct sqlclntstate *clnt);
-void sync_index_data_cursors(struct sql_thread *thd);
-const char *clnt_last_release_str(struct sqlclntstate *clnt, char *buf, size_t sz);
-/* clear the release pacing / last-release state; call once per run */
-void clnt_reset_release_state(struct sqlclntstate *clnt);
 
 void clearClientSideRow(struct sqlclntstate *clnt);
 struct temptable get_tbl_by_rootpg(const sqlite3 *, int);
@@ -1780,6 +1748,7 @@ void add_lru_evbuffer(struct sqlclntstate *);
 void rem_lru_evbuffer(struct sqlclntstate *);
 void add_sql_evbuffer(struct sqlclntstate *);
 void rem_sql_evbuffer(struct sqlclntstate *);
+int get_active_connections(void);
 void update_col_info(struct sql_col_info *info, int);
 void sqlengine_work_appsock(struct sqlthdstate *, struct sqlclntstate *);
 const char *sqlite3ErrStr(int);

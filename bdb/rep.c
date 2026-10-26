@@ -25,6 +25,7 @@
 #include <unistd.h>
 #include <poll.h>
 
+#include "cluster_allow_list.h"
 #include "debug_switches.h"
 
 #include "bdb_int.h"
@@ -2588,15 +2589,19 @@ static void got_new_seqnum_from_node(bdb_state_type *bdb_state,
         if (h->coherent_state == STATE_INCOHERENT ||
             h->coherent_state == STATE_INCOHERENT_WAIT) {
             if (bdb_state->callback->nodeup_drtest_rtn) {
-                if ((nodeup = bdb_state->callback->nodeup_drtest_rtn(bdb_state, host, &is_drtest)) || is_drtest != 0) {
+                nodeup = bdb_state->callback->nodeup_drtest_rtn(bdb_state, host, &is_drtest);
+                int in_penalty = downgrade_penalty && (gettimeofday_ms() - h->last_downgrade_time) <= downgrade_penalty;
+                /* A node already INCOHERENT_WAIT stays there while it is dr-tested offline
+                 * or within the downgrade penalty: nothing to re-evaluate on its acks */
+                int stay_waiting = h->coherent_state == STATE_INCOHERENT_WAIT && ((!nodeup && is_drtest) || in_penalty);
+                if ((nodeup || is_drtest != 0) && !stay_waiting) {
                     rc = bdb_wait_for_seqnum_from_node_nowait_int(
                         bdb_state, &m->seqnum, hostinterned);
                     if (rc == 0) {
                         /* prevent a node from becoming coherent for at least
                          * downgrade_penalty seconds after an event that would
                          * delay commits (the last downgrade) */
-                        if ((!nodeup && is_drtest) ||
-                            (downgrade_penalty && (gettimeofday_ms() - h->last_downgrade_time) <= downgrade_penalty)) {
+                        if ((!nodeup && is_drtest) || in_penalty) {
                             set_coherent_state(bdb_state, hostinterned, STATE_INCOHERENT_WAIT, __func__, __LINE__);
                         } else {
                             /* dont send here under lock */
@@ -2866,6 +2871,11 @@ static int bdb_track_replication_time(bdb_state_type *bdb_state,
 
     struct waiting_for_lsn *waitforlsn;
     struct hostinfo *h = retrieve_hostinfo(host);
+
+    /* Nothing to time if it has acked this already: the entry would only go
+     * at its next ack, up to a lease renewal later, and make it look slow. */
+    if (log_compare(&h->seqnum.lsn, &seqnum->lsn) >= 0)
+        return 0;
 
     if (h->waitlist.count < bdb_state->attr->track_replication_times_max_lsns) {
         waitforlsn = pool_getablk(bdb_state->seqnum_info->trackpool);
@@ -4782,6 +4792,7 @@ void berkdb_receive_msg(void *ack_handle, void *usr_ptr, char *from_host,
             buf_get(&node, sizeof(int), p_buf, p_buf_end);
 
             print(bdb_state, "adding node %d to sanctioned list\n", node);
+            cluster_allow_list_add_host(hostname(node));
             net_add_to_sanctioned(bdb_state->repinfo->netinfo, hostname(node),
                                   0);
         }
@@ -4795,6 +4806,7 @@ void berkdb_receive_msg(void *ack_handle, void *usr_ptr, char *from_host,
         } else {
             print(bdb_state, "adding host %s to sanctioned list\n",
                   (char *)dta);
+            cluster_allow_list_add_host((char *)dta);
             net_add_to_sanctioned(bdb_state->repinfo->netinfo,
                                   intern((char *)dta), 0);
         }

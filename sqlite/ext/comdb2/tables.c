@@ -190,6 +190,8 @@ int comdb2SystblInit(
   if (rc == SQLITE_OK)
     rc = systblActiveOsqlsInit(db);
   if (rc == SQLITE_OK)
+    rc = systblReplicationInit(db);
+  if (rc == SQLITE_OK)
     rc = systblBlkseqInit(db);
   if (rc == SQLITE_OK)
     rc = systblFingerprintsInit(db);
@@ -243,6 +245,8 @@ int comdb2SystblInit(
     rc = systblPreparedInit(db);
   if (rc == SQLITE_OK)
     rc = systblSchemaVersionsInit(db);
+  if (rc == SQLITE_OK)
+    rc = systblSchemasInit(db);
   if (rc == SQLITE_OK)
     rc = systblTableMetricsInit(db);
   if (rc == SQLITE_OK)

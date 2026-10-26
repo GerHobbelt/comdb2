@@ -160,8 +160,17 @@ extern int __txn_commit_map_enabled(void);
 /* DB_llog_fingerprint (bdb/llog.src), spelled numerically because berkdb cannot
  * include llog_auto.h -- as with the other llog rectypes named in this file. */
 #define REP_LLOG_FINGERPRINT 10022
+#define REP_LLOG_CLIENTINFO 10023
 extern int gbl_log_fingerprint;
 extern int bdb_fingerprint_from_logrec(DB_ENV *, void *, unsigned char *, size_t);
+extern int gbl_log_clientinfo;
+extern void *bdb_clientinfo_from_logrec(DB_ENV *, void *);
+extern void bdb_clientinfo_free(void *);
+extern u_int32_t bdb_clientinfo_id(void *);
+extern void bdb_replication_thread_begin(u_int32_t, u_int32_t);
+extern void bdb_replication_thread_client(void *);
+extern void bdb_replication_thread_fingerprint(const u_int8_t *);
+extern void bdb_replication_thread_end(void);
 
 int64_t gbl_rep_trans_parallel = 0, gbl_rep_trans_serial =
 	0, gbl_rep_trans_deadlocked = 0, gbl_rep_trans_inline =
@@ -424,6 +433,10 @@ lc_free(DB_ENV *dbenv, struct __recovery_processor *rp, LSN_COLLECTION * lc)
 		}
 		__os_free(dbenv, lc->child_utxnids);
 		lc->child_utxnids = NULL;
+	}
+	if (lc->clientinfo != NULL) {
+		bdb_clientinfo_free(lc->clientinfo);
+		lc->clientinfo = NULL;
 	}
 	lc->array = NULL;
 	lc->nlsns = 0;
@@ -4244,12 +4257,19 @@ worker_thd(struct thdpool *pool, void *work, void *thddata, int op)
 	 * record's page-ins to the apply counters instead of the read ones. */
 	bb_berkdb_fingerprint_rtstats_set_role(BB_BERKDB_FP_ROLE_APPLY);
 
+	/* This thread's comdb2_replication row, for as long as it is applying.
+	 * The client may be NULL -- the row is the thread, not the client. */
+	bdb_replication_thread_begin(commit_lsn.file, commit_lsn.offset);
+	bdb_replication_thread_client(rp->clientinfo);
+
 	while (rr) {
 		/* Per record, not per queue: fileid fan-out splits a txn across
 		 * workers, and a txn can span statements. */
-		if (rr->have_fingerprint)
+		if (rr->have_fingerprint) {
 			bb_berkdb_fingerprint_rtstats_set_apply(rr->fingerprint,
 				sizeof(rr->fingerprint), 0);
+			bdb_replication_thread_fingerprint(rr->fingerprint);
+		}
 
 		if (rr->logdbt.data == NULL) {
 			if (logc == NULL) {
@@ -4310,6 +4330,7 @@ worker_thd(struct thdpool *pool, void *work, void *thddata, int op)
 
 	/* Disarm: the next txn on this pooled thread must not inherit it. */
 	bb_berkdb_fingerprint_rtstats_clear();
+	bdb_replication_thread_end();
 
 	if (logc) {
 		if (tmpdbt.data)
@@ -4976,6 +4997,9 @@ __rep_process_txn_int(dbenv, rctl, rec, ltrans, maxlsn, commit_gen, rep_gen, loc
 {
 	DBT data_dbt, *lock_dbt = NULL, lock_dbt_mem = {0};
 	LTDESC *lt = NULL;
+	/* Up here, not beside the phase-2 loop: err: reads it, and the earlier
+	 * goto err1/err would jump past an initializer down there. */
+	void *cur_clientinfo = NULL, *ci = NULL;
 	LSN_COLLECTION lc;
 	DB_LOCKREQ req, *lvp;
 	DB_LOGC *logc;
@@ -5225,12 +5249,17 @@ __rep_process_txn_int(dbenv, rctl, rec, ltrans, maxlsn, commit_gen, rep_gen, loc
 			lc = *lcin;
 		else {
 			/* Phase 1.  Get a list of the LSNs in this transaction, and sort it. */
+			lc.want_clientinfo = gbl_log_clientinfo;
 			if ((ret = __rep_collect_txn_txnid(dbenv, &prev_lsn, &lc,
 							&had_serializable_records, NULL, txnid)) != 0) {
+				/* lcin is unset, so the lc_free at the end skips it. */
+				lc_free(dbenv, NULL, &lc);
 				line = __LINE__;
 				goto err;
 			}
 			lcin = &lc;
+			cur_clientinfo = lc.clientinfo;
+			lc.clientinfo = NULL;
 			/* here's the bug!!!! ! */
 			qsort(lc.array, lc.nlsns, sizeof(struct logrecord),
 					__rep_lsn_cmp);
@@ -5250,9 +5279,19 @@ __rep_process_txn_int(dbenv, rctl, rec, ltrans, maxlsn, commit_gen, rep_gen, loc
 
 	gbl_rep_lockid = lockid;
 
+	/* A serial fallback from the concurrent path collected into rp. */
+	if (cur_clientinfo == NULL && rp != NULL)
+		ci = rp->clientinfo;
+	else
+		ci = cur_clientinfo;
+
 	/* Before __lock_get_list() below, not just before phase 2: the txn's locks
-	 * are read from the commit record and all taken there. Cleared at err:. */
+	 * are read from the commit record and all taken there, stamped with the
+	 * client_id this row reports. Both cleared at err:. */
+	bdb_replication_thread_begin(rctl->lsn.file, rctl->lsn.offset);
+	bdb_replication_thread_client(ci);
 	bb_berkdb_fingerprint_rtstats_set_role(BB_BERKDB_FP_ROLE_APPLY);
+	bb_berkdb_fingerprint_rtstats_set_client_id(bdb_clientinfo_id(ci));
 
 	if (get_locks_and_ack) {
 
@@ -5407,12 +5446,17 @@ __rep_process_txn_int(dbenv, rctl, rec, ltrans, maxlsn, commit_gen, rep_gen, loc
 			lc = *lcin;
 		else {
 			/* Phase 1.  Get a list of the LSNs in this transaction, and sort it. */
+			lc.want_clientinfo = gbl_log_clientinfo;
 			if ((ret = __rep_collect_txn_txnid(dbenv, &prev_lsn, &lc,
 							&had_serializable_records, NULL, txnid)) != 0) {
+				/* lcin is unset, so the lc_free at the end skips it. */
+				lc_free(dbenv, NULL, &lc);
 				line = __LINE__;
 				goto err;
 			}
 			lcin = &lc;
+			cur_clientinfo = lc.clientinfo;
+			lc.clientinfo = NULL;
 			/* here's the bug!!!! ! */
 			qsort(lc.array, lc.nlsns, sizeof(struct logrecord),
 					__rep_lsn_cmp);
@@ -5454,6 +5498,9 @@ __rep_process_txn_int(dbenv, rctl, rec, ltrans, maxlsn, commit_gen, rep_gen, loc
 	 * in LSN order on one thread, so it arms as it goes. */
 	u_int8_t cur_fingerprint[16];
 	int have_cur_fingerprint = 0;
+
+	/* Only news when collected after locking; NULL is a no-op. */
+	bdb_replication_thread_client(cur_clientinfo);
 
 	/* Phase 2: Apply updates. */
 	for (i = 0; i < lc.nlsns; i++) {
@@ -5501,9 +5548,11 @@ __rep_process_txn_int(dbenv, rctl, rec, ltrans, maxlsn, commit_gen, rep_gen, loc
 		}
 
 		if (dispatch_rectype(rectype)) {
-			if (have_cur_fingerprint)
+			if (have_cur_fingerprint) {
 				bb_berkdb_fingerprint_rtstats_set_apply(
 					cur_fingerprint, sizeof(cur_fingerprint), 0);
+				bdb_replication_thread_fingerprint(cur_fingerprint);
+			}
 
 			ret = __db_dispatch(dbenv, dbenv->recover_dtab,
 				dbenv->recover_dtab_size,
@@ -5565,6 +5614,13 @@ err:
 
 	/* Disarm. Normal completion falls through here too, not just errors. */
 	bb_berkdb_fingerprint_rtstats_clear();
+	/* Safe on a goto err from before phase 2: it only touches a row this
+	 * thread actually published. */
+	bdb_replication_thread_end();
+	if (cur_clientinfo != NULL) {
+		bdb_clientinfo_free(cur_clientinfo);
+		cur_clientinfo = NULL;
+	}
 
 	memset(&req, 0, sizeof(req));
 
@@ -5838,6 +5894,11 @@ reset_recovery_processor(rp)
 	if (rp->txninfo != NULL) {
 		__db_txnlist_end(dbenv, rp->txninfo);
 		rp->txninfo = NULL;
+	}
+
+	if (rp->clientinfo != NULL) {
+		bdb_clientinfo_free(rp->clientinfo);
+		rp->clientinfo = NULL;
 	}
 
 	lc_free(dbenv, rp, &rp->lc);
@@ -6177,6 +6238,7 @@ bad_resize:	;
 	}
 
 	if (collect_before_locking) {
+		rp->lc.want_clientinfo = gbl_log_clientinfo;
 		if ((ret = __rep_collect_txn_txnid(dbenv, &prev_lsn, &rp->lc,
 				&had_serializable_records, rp, txnid)) != 0) {
 #if defined ABORT_ON_CONCURRENT_ERROR
@@ -6187,6 +6249,8 @@ bad_resize:	;
 		}
 		qsort(rp->lc.array, rp->lc.nlsns, sizeof(struct logrecord),
 			__rep_lsn_cmp);
+		rp->clientinfo = rp->lc.clientinfo;
+		rp->lc.clientinfo = NULL;
 	}
 
 	if (utxnid) {
@@ -6245,14 +6309,19 @@ bad_resize:	;
 	assert(gbl_rep_lock_time_ms == 0);
 	gbl_rep_lock_time_ms = comdb2_time_epochms();
 	/* The txn's locks are all taken here, off the commit record, so this is the
-	 * only arm that reaches them -- redo itself takes no locks. */
+	 * only arm that reaches them -- redo itself takes no locks. The row is up
+	 * while we wait on them; the workers' rows carry the same client_id. */
+	bdb_replication_thread_begin(rctl->lsn.file, rctl->lsn.offset);
+	bdb_replication_thread_client(rp->clientinfo);
 	bb_berkdb_fingerprint_rtstats_set_role(BB_BERKDB_FP_ROLE_APPLY);
+	bb_berkdb_fingerprint_rtstats_set_client_id(bdb_clientinfo_id(rp->clientinfo));
 	ret = !rp->context ?
 		__lock_get_list_context(dbenv, lockid, flags, DB_LOCK_WRITE,
 		copy_compare ? &lock_dbt_copy : lock_dbt, &rp->context, &(rctl->lsn), &pglogs, &keycnt)
 		: __lock_get_list(dbenv, lockid, flags, DB_LOCK_WRITE,
 		copy_compare ? &lock_dbt_copy : lock_dbt, &(rctl->lsn), &pglogs, &keycnt, stdout);
 	bb_berkdb_fingerprint_rtstats_clear();
+	bdb_replication_thread_end();
 	if (copy_compare) {
 		if (memcmp(lock_dbt_copy.data, lock_dbt->data, lock_dbt->size) != 0) {
 			logmsg(LOGMSG_ERROR, "%s:%d lock_get_list modified the lock_dbt\n", __func__, __LINE__);
@@ -6329,6 +6398,7 @@ bad_resize:	;
 	/* Had serializable records means the transaction has a record type that requires
 	 * this transaction to be processed serially. */
 	if (!collect_before_locking) {
+		rp->lc.want_clientinfo = gbl_log_clientinfo;
 		if ((ret = __rep_collect_txn_txnid(dbenv, &prev_lsn, &rp->lc,
 				&had_serializable_records, rp, txnid)) != 0) {
 #if defined ABORT_ON_CONCURRENT_ERROR
@@ -6339,6 +6409,8 @@ bad_resize:	;
 		}
 		qsort(rp->lc.array, rp->lc.nlsns, sizeof(struct logrecord),
 			__rep_lsn_cmp);
+		rp->clientinfo = rp->lc.clientinfo;
+		rp->lc.clientinfo = NULL;
 	}
 
 #ifndef NDEBUG
@@ -6677,6 +6749,11 @@ __rep_collect_txn_from_log(dbenv, lsnp, lc, had_serializable_records, rp)
 				had_serializable_records, rp);
 		} else {
 
+			if (lc->want_clientinfo && lc->clientinfo == NULL &&
+				rectype == REP_LLOG_CLIENTINFO)
+				lc->clientinfo =
+					bdb_clientinfo_from_logrec(dbenv, data.data);
+
 			__rep_classify_type(rectype, had_serializable_records);
 			if (gbl_ufid_add_on_collect && !DB_RECTYPE_IS_LOGICAL(rectype) && DB_RECTYPE_HAS_UFID(rectype)) {
 				DB *file_dbp;
@@ -6802,10 +6879,26 @@ __rep_collect_txn_txnid_int(dbenv, lsnp, lc, had_serializable_records, rp, txnid
 	lc->filled_from_cache = 0;
 
 	if (dbenv->attr.cache_lc && txnid) {
+		int want_clientinfo = lc->want_clientinfo;
 		ret = __lc_cache_get(dbenv, lsnp, lc, txnid);
 		/* TODO: had_serializable/had_logical/had_commit - store in lc? */
 
 		if (ret == 0) {
+			/* The get overwrote lc; the records are all in memory. */
+			lc->want_clientinfo = want_clientinfo;
+			for (int i = 0; want_clientinfo && i < lc->nlsns; i++) {
+				u_int32_t rectype;
+				if (lc->array[i].rec.data == NULL)
+					continue;
+				LOGCOPY_32(&rectype, lc->array[i].rec.data);
+				normalize_rectype(&rectype);
+				if (rectype == REP_LLOG_CLIENTINFO) {
+					lc->clientinfo = bdb_clientinfo_from_logrec(
+						dbenv, lc->array[i].rec.data);
+					break;
+				}
+			}
+
 			if (had_serializable_records)
 				*had_serializable_records =
 					lc->had_serializable_records;

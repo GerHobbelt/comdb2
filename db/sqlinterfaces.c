@@ -98,6 +98,7 @@
 #include <net_appsock.h>
 #include <typessql.h>
 #include <sqlwriter.h>
+#include <crc32c.h>
 
 /*
 ** WARNING: These enumeration values are not arbitrary.  They represent
@@ -187,6 +188,13 @@ comdb2_query_preparer_t *query_preparer_plugin;
 int gbl_sql_recover_time = 10;
 int gbl_debug_recover_deadlock_evbuffer = 0;
 int gbl_sql_row_delay_msecs = 0; /* testing delay per sql row, before sending the row */
+
+/* Client sql requests by isolation level, and point-in-time snapshot txns */
+int64_t gbl_sql_socksql_requests = 0;
+int64_t gbl_sql_read_committed_requests = 0;
+int64_t gbl_sql_serializable_requests = 0;
+int64_t gbl_sql_snapshot_requests = 0;
+int64_t gbl_sql_snapshot_asof_requests = 0;
 
 void rcache_init(size_t, size_t);
 void rcache_destroy(void);
@@ -1537,6 +1545,14 @@ static inline int get_asof_snapshot(struct sqlclntstate *clnt)
     return clnt->is_asof_snapshot;
 }
 
+static const char *internal_api_type(struct sqlclntstate *);
+
+/* Request metrics skip internal clients and verify-retry replays */
+static inline int is_countable_request(struct sqlclntstate *clnt)
+{
+    return !clnt->osql.in_replay_nested && clnt->plugin.api_type != internal_api_type;
+}
+
 static int snapshot_as_of(struct sqlclntstate *clnt)
 {
     int epoch = 0;
@@ -1552,6 +1568,10 @@ static int snapshot_as_of(struct sqlclntstate *clnt)
     } else {
         clnt->snapshot = epoch;
         set_asof_snapshot(clnt, (epoch != 0), __func__, __LINE__);
+        /* Only serializable and snapshot honor AS OF; other levels ignore it */
+        if (epoch != 0 && is_countable_request(clnt) &&
+            (clnt->dbtran.mode == TRANLEVEL_SNAPISOL || clnt->dbtran.mode == TRANLEVEL_SERIAL))
+            ATOMIC_ADD64(gbl_sql_snapshot_asof_requests, 1);
     }
     return 0;
 }
@@ -2831,48 +2851,19 @@ static int check_thd_gen(struct sqlthdstate *thd, struct sqlclntstate *clnt, int
     return SQLITE_OK;
 }
 
-static const char *rlocks_reason_str(rlocks_reason_t reason)
+int release_locks_int(const char *trace, const char *func, int line, struct sqlclntstate *clnt)
 {
-    switch (reason) {
-    case RLOCKS_REASON_SI_LOCKWAIT:
-        return "replication is waiting on si-session";
-    case RLOCKS_REASON_LOCKWAIT:
-        return "replication is waiting on session";
-    case RLOCKS_REASON_RANDOM:
-        return "random release";
-    case RLOCKS_REASON_LOCK_DESIRED:
-        return "release locks on emit-row for lock-desired";
-    case RLOCKS_REASON_EMIT_ROW:
-        return "release locks on emit-row";
-    case RLOCKS_REASON_LONG_REPWAIT:
-        return "long repwait at emit-row";
-    case RLOCKS_REASON_SLOW_READER:
-        return "slow reader";
-    default:
-        return "unknown";
-    }
-}
-
-int release_locks_int(rlocks_reason_t reason, const char *func, int line, struct sqlclntstate *clnt, uint32_t rd_flags)
-{
-    struct sql_thread *thd = pthread_getspecific(query_info_key);
     if (!clnt) {
+        struct sql_thread *thd = pthread_getspecific(query_info_key);
         if (thd) clnt = thd->clnt;
     }
     if (!clnt || !clnt->dbtran.cursor_tran) return -1;
     extern int gbl_sql_release_locks_trace;
     if (gbl_sql_release_locks_trace) {
         logmsg(LOGMSG_USER, "Releasing locks for lockid %d, %s\n",
-               bdb_get_lid_from_cursortran(clnt->dbtran.cursor_tran), rlocks_reason_str(reason));
+               bdb_get_lid_from_cursortran(clnt->dbtran.cursor_tran), trace);
     }
-    /* Before dropping locks for a page-lock waiter, sync any lagging deferred
-       data cursors to their paired index cursor's genid so a deferred seek
-       resolved after the release still finds its row (see
-       sync_index_data_cursors). */
-    if ((reason == RLOCKS_REASON_LOCKWAIT || (rd_flags & RECOVER_DEADLOCK_PAGELOCKS_ONLY)) && thd &&
-        clnt->recover_deadlock_sync_dta && !clnt->recover_deadlock_skip_sync_dta)
-        sync_index_data_cursors(thd);
-    return recover_deadlock_flags(thedb->bdb_env, clnt, NULL, -1, func, line, rd_flags);
+    return recover_deadlock_flags(thedb->bdb_env, clnt, NULL, -1, func, line, 0);
 }
 
 /* Release-locks if rep-thread is blocked longer than this many ms */
@@ -2888,7 +2879,7 @@ int release_locks_on_emit_row(struct sqlclntstate *clnt)
 
     /* Always release if we're emitting during a master change */
     if (bdb_lock_desired(thedb->bdb_env))
-        return release_locks_int(RLOCKS_REASON_LOCK_DESIRED, __func__, __LINE__, clnt, 0);
+        return release_locks_int("release locks on emit-row for lock-desired", __func__, __LINE__, clnt);
 
     /* Short circuit if check-waiters or tunable is disabled */
     if (!gbl_locks_check_waiters)
@@ -2900,7 +2891,7 @@ int release_locks_on_emit_row(struct sqlclntstate *clnt)
     /* Release locks randomly for testing */
     if (gbl_sql_random_release_interval &&
         !(rand() % gbl_sql_random_release_interval))
-        return release_locks_int(RLOCKS_REASON_RANDOM, __func__, __LINE__, clnt, 0);
+        return release_locks_int("random release emit-row", __func__, __LINE__, clnt);
 
     /* Short circuit if we don't have any waiters */
     if (!bdb_curtran_has_waiters(thedb->bdb_env, clnt->dbtran.cursor_tran))
@@ -2908,12 +2899,12 @@ int release_locks_on_emit_row(struct sqlclntstate *clnt)
 
     /* We're emitting a row & have waiters */
     if (!gbl_rep_wait_release_ms || thedb->master == gbl_myhostname)
-        return release_locks_int(RLOCKS_REASON_EMIT_ROW, __func__, __LINE__, clnt, 0);
+        return release_locks_int("release locks on emit-row", __func__, __LINE__, clnt);
 
     /* We're emitting a row and are blocking replication */
     if (rep_lock_time_ms &&
         (comdb2_time_epochms() - rep_lock_time_ms) > gbl_rep_wait_release_ms)
-        return release_locks_int(RLOCKS_REASON_LONG_REPWAIT, __func__, __LINE__, clnt, 0);
+        return release_locks_int("long repwait at emit-row", __func__, __LINE__, clnt);
 
     return 0;
 }
@@ -3411,6 +3402,8 @@ static int get_prepared_stmt_int(struct sqlthdstate *thd,
         /* Unconditional: show role 'R' even when fingerprinting is off and there
          * is no fingerprint to pair with it. Cleared in sqlite_done(). */
         bdb_fingerprint_rtstats_set_role(BDB_FP_ROLE_SQL);
+        /* An 'R' lock's client is the connection -- joins comdb2_connections. */
+        bdb_fingerprint_rtstats_set_client_id(sql_connection_client_id(clnt));
 
         /* t is this fingerprint's gbl_fingerprint_hash entry (NULL until its
          * first execution completes); pass its presence as has_main_entry. */
@@ -4377,6 +4370,30 @@ static int check_done_func(void *obj)
     return -1;
 }
 
+/* Count client requests by isolation level; skip internal clients and replays */
+static void count_isolation_level(struct sqlclntstate *clnt)
+{
+    if (!is_countable_request(clnt))
+        return;
+
+    switch (clnt->dbtran.mode) {
+    case TRANLEVEL_SOSQL:
+        ATOMIC_ADD64(gbl_sql_socksql_requests, 1);
+        break;
+    case TRANLEVEL_RECOM:
+        ATOMIC_ADD64(gbl_sql_read_committed_requests, 1);
+        break;
+    case TRANLEVEL_SERIAL:
+        ATOMIC_ADD64(gbl_sql_serializable_requests, 1);
+        break;
+    case TRANLEVEL_SNAPISOL:
+        ATOMIC_ADD64(gbl_sql_snapshot_requests, 1);
+        break;
+    default:
+        break;
+    }
+}
+
 /**
  * Main driver of SQL processing, for both sqlite and non-sqlite requests
  */
@@ -4396,6 +4413,8 @@ static int execute_sql_query(struct sqlthdstate *thd, struct sqlclntstate *clnt)
 
     if (gbl_2pc && !clnt->use_2pc && !in_client_trans(clnt))
         clnt->use_2pc = gbl_2pc;
+
+    count_isolation_level(clnt);
 
     /* is this a snapshot? special processing */
     rc = get_high_availability(clnt);
@@ -5766,7 +5785,7 @@ static int recover_deadlock_sbuf(struct sqlclntstate *clnt)
 
     /* Sql thread */
     if (thd) {
-        if (release_locks_int(RLOCKS_REASON_SLOW_READER, __func__, __LINE__, clnt, 0) != 0) {
+        if (release_locks_int("slow reader", __func__, __LINE__, clnt) != 0) {
             assert(bdb_lockref() == 0);
             logmsg(LOGMSG_ERROR, "%s release_locks failed\n", __func__);
             return 1;
@@ -6230,10 +6249,30 @@ static const char* connstate_str(enum connection_state s) {
     }
 }
 
+/* Client connections that are queued, running, or idle inside a client transaction */
+static int32_t active_connections = 0;
+
+/* Call with state_lk held */
+static void update_active_connection(struct sqlclntstate *clnt)
+{
+    int active = clnt->in_sql_evbuffers && (clnt->state == CONNECTION_QUEUED || clnt->state == CONNECTION_RUNNING ||
+                                            (clnt->state == CONNECTION_IDLE && in_client_trans(clnt)));
+    if (active != clnt->in_active_count) {
+        ATOMIC_ADD32(active_connections, active ? 1 : -1);
+        clnt->in_active_count = active;
+    }
+}
+
+int get_active_connections(void)
+{
+    return ATOMIC_LOAD32(active_connections);
+}
+
 void clnt_change_state(struct sqlclntstate *clnt, enum connection_state state) {
     clnt->state_start_time = comdb2_time_epochms();
     Pthread_mutex_lock(&clnt->state_lk);
     clnt->state = state;
+    update_active_connection(clnt);
     Pthread_mutex_unlock(&clnt->state_lk);
 }
 
@@ -6667,7 +6706,7 @@ void comdb2_set_sqlite_vdbe_dtprec(Vdbe *p)
 void run_internal_sql(char *sql)
 {
     struct sqlclntstate clnt;
-    start_internal_sql_clnt(&clnt, 0);
+    start_internal_sql_clnt_named(&clnt, 0, "internal_sql");
     clnt.sql = skipws(sql);
     int rc = dispatch_sql_query(&clnt);
     if (rc || clnt.query_rc || clnt.saved_errstr) {
@@ -6679,9 +6718,18 @@ void run_internal_sql(char *sql)
     end_internal_sql_clnt(&clnt);
 }
 
+/* The id comdb2_locks.client_id carries for this connection's reads. Defined
+ * once here so the lock stamp and comdb2_connections cannot drift apart. */
+uint32_t sql_connection_client_id(const struct sqlclntstate *clnt)
+{
+    uint32_t id = crc32c((const uint8_t *)&clnt->connid, sizeof(clnt->connid));
+    return id ? id : 1; /* 0 means unknown on the lock */
+}
+
 static void gather_connection_int(struct connection_info *c, struct sqlclntstate *clnt)
 {
     c->connection_id = clnt->connid;
+    c->client_id = sql_connection_client_id(clnt);
     c->pid = clnt->last_pid;
     c->total_sql = clnt->total_sql;
     c->sql_since_reset = clnt->sql_since_reset;
@@ -6814,6 +6862,10 @@ void add_sql_evbuffer(struct sqlclntstate *clnt)
     Pthread_mutex_lock(&lru_evbuffers_mtx);
     TAILQ_INSERT_TAIL(&sql_evbuffers, clnt, sql_entry);
     Pthread_mutex_unlock(&lru_evbuffers_mtx);
+    Pthread_mutex_lock(&clnt->state_lk);
+    clnt->in_sql_evbuffers = 1;
+    update_active_connection(clnt);
+    Pthread_mutex_unlock(&clnt->state_lk);
 }
 
 void rem_sql_evbuffer(struct sqlclntstate *clnt)
@@ -6821,6 +6873,10 @@ void rem_sql_evbuffer(struct sqlclntstate *clnt)
     Pthread_mutex_lock(&lru_evbuffers_mtx);
     TAILQ_REMOVE(&sql_evbuffers, clnt, sql_entry);
     Pthread_mutex_unlock(&lru_evbuffers_mtx);
+    Pthread_mutex_lock(&clnt->state_lk);
+    clnt->in_sql_evbuffers = 0;
+    update_active_connection(clnt);
+    Pthread_mutex_unlock(&clnt->state_lk);
 }
 
 void init_lru_evbuffer(struct sqlclntstate *clnt)
@@ -7087,23 +7143,31 @@ static int internal_get_x509_attr(struct sqlclntstate *a, int b, void *c, int d)
 }
 static const char * internal_api_type(struct sqlclntstate *clnt)
 {
-    return "internal";
+    return clnt->internal_api_type ? clnt->internal_api_type : "internal";
 }
 void *internal_get_identity(struct sqlclntstate *clnt)
 {
     return NULL;
 }
 
-void start_internal_sql_clnt(struct sqlclntstate *clnt, int bypass_auth)
+/* name is reported as the api_type, so the auth plugin and reqlog can tell internal requests apart.
+   It must be a string literal: reqlog keeps the pointer. */
+void start_internal_sql_clnt_named(struct sqlclntstate *clnt, int bypass_auth, const char *name)
 {
     reset_clnt(clnt, 1);
     plugin_set_callbacks(clnt, internal);
     clnt->dbtran.mode = TRANLEVEL_SOSQL;
     clr_high_availability(clnt);
     clnt->argv0 = strdup("comdb2.tsk");
+    clnt->internal_api_type = name;
     clnt->origin = gbl_myhostname;
     clnt->conninfo.pid = gbl_mypid;
     clnt->current_user.bypass_auth = bypass_auth;
+}
+
+void start_internal_sql_clnt(struct sqlclntstate *clnt, int bypass_auth)
+{
+    start_internal_sql_clnt_named(clnt, bypass_auth, "internal");
 }
 
 int run_internal_sql_clnt(struct sqlclntstate *clnt, char *sql)
@@ -7125,7 +7189,7 @@ int run_internal_sql_clnt(struct sqlclntstate *clnt, char *sql)
 
 static inline void init_internal_sql_clnt(struct sqlclntstate *clnt, struct schema_mem *sm)
 {
-    start_internal_sql_clnt(clnt, 0);
+    start_internal_sql_clnt_named(clnt, 0, "internal_sql_function");
 
     if (sm) {
         clnt->verify_indexes = 1;

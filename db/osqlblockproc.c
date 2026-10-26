@@ -1213,6 +1213,9 @@ static int apply_changes(struct ireq *iq, blocksql_tran_t *tran, void *iq_tran,
     /* Unconditional: show role 'W' even when osql_send_fingerprint is off and
      * no OSQL_FINGERPRINT arrives to name the statement. */
     bdb_fingerprint_rtstats_set_role(BDB_FP_ROLE_WRITE);
+    /* A 'W' lock's client is the session -- joins comdb2_active_osqls. */
+    if (iq->sorese)
+        bdb_fingerprint_rtstats_set_client_id(iq->sorese->client_id);
 
     /* go through the complete list and apply all the changes */
     out_rc = process_this_session(iq, iq_tran, iq->sorese, &bdberr, nops, err,
@@ -1345,18 +1348,19 @@ int bplog_schemachange_run(struct ireq *iq, uuid_t uuid, void *pscs)
 
     /* run the asynchronous (do_XX) part of the schema changes */
     LISTC_FOR_EACH_SAFE(scs, sc, tmp, scs_lnk) {
+        char tablename[MAXTABLELEN];
         iq->sc = sc;
         iq->sc->iq = iq;
-        rc = osql_process_schemachange(sc, uuid);
-        /* remove this from session, cleanup will be done by bp writer */
+        /* remove this from session, cleanup will be done by bp writer;
+         * do it before processing, which frees sc on failure */
         listc_rfl(scs, sc);
-        if (rc)
+        strncpy0(tablename, sc->tablename, sizeof(tablename));
+        rc = osql_process_schemachange(sc, uuid);
+        if (rc) {
+            logmsg(LOGMSG_DEBUG, "schema change %s returns rc %d\n", tablename, rc);
             break;
+        }
     }
-
-    if (rc)
-        logmsg(LOGMSG_DEBUG, "schema change %s returns rc %d\n",
-               sc->tablename, rc);
 
     return rc;
 }

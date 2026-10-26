@@ -104,7 +104,7 @@ extern int gbl_osql_verify_retries_max;
 extern int verbose_deadlocks;
 extern int gbl_goslow;
 extern int n_commits;
-extern int n_commit_time;
+extern long long n_commit_time;
 extern pthread_mutex_t osqlpf_mutex;
 extern int gbl_prefault_udp;
 extern int gbl_reorder_socksql_no_deadlock;
@@ -471,6 +471,35 @@ const char *breq2a(int req)
     }
 }
 
+/* A tagged write landing on a replicant is forwarded to the master instead of
+   being refused, so the replicant holds request state until the master answers.
+   We would rather just reject, but nobody knows what still relies on it.  Report
+   the forwards so production can say whether anything still does.
+
+   The count is exposed as the forwarded_block_reqs metric, so it is seen even
+   when the rate limit drops the line.  The rate limit is only a guard against a
+   flood: if these turn out to be as rare as we expect, every one of them gets a
+   line. */
+int64_t gbl_forwarded_block_reqs = 0;
+static uint64_t gbl_fwd_block_lastpr = 0;
+
+static void log_forwarded_block(struct ireq *iq, const char *mstr, const char *kind)
+{
+    uint64_t now;
+    int64_t count = ATOMIC_ADD64(gbl_forwarded_block_reqs, 1);
+
+    now = gettimeofday_ms();
+    if (now - gbl_fwd_block_lastpr < 1000)
+        return;
+    gbl_fwd_block_lastpr = now;
+
+    /* sock=1 is the offload-net path (NET_BLOCK_REQ); sock=0 is the legacy IPC
+       hand-off, which only exists when the internal plugins are linked in.
+       getorigin() contains spaces, so quote it to keep the line parseable. */
+    logmsg(LOGMSG_WARN, "FWD_BLOCK_TO_MASTER: kind=%s sock=%d from=\"%s\" master=%s opcode=%d count=%" PRId64 "\n",
+           kind, iq->is_socketrequest ? 1 : 0, getorigin(iq), mstr ? mstr : "???", iq->opcode, count);
+}
+
 /* this forwards the block operation to master machine.  then it adds
    response to table of outstanding requests to await reply and log catch-up */
 static int forward_longblock_to_master(struct ireq *iq,
@@ -512,16 +541,9 @@ static int forward_longblock_to_master(struct ireq *iq,
     if (iq->debug)
         reqprintf(iq, "forwarded req from %s to master node %s db %d rqlen "
                 "%zu\n", getorigin(iq), mstr, iq->origdb->dbnum, req_len);
-    if (iq->is_socketrequest || iq->ipc_sndbak) {
-        if (iq->sb == NULL && iq->is_socketrequest) {
-            // what case is this?
-            return ERR_INCOHERENT;
-        } else {
-            rc = offload_comm_send_blockreq(mstr, iq->request_data,
-                                            iq->p_buf_out_start, req_len);
-            free_bigbuf_nosignal(iq->p_buf_out_start);
-        }
-    } else if (comdb2_ipc_swapnpasdb_sinfo) {
+    /* tolongblock() rejects socket and ipc_sndbak requests before forwarding,
+       so only the fstsnd path is reachable here. */
+    if (comdb2_ipc_swapnpasdb_sinfo) {
         /* Don't change anything in request for socket-fstsnd. */
         if (comdb2_ipc_setrmtdbmc) {
             if (iq->origdb->dbnum)
@@ -1746,6 +1768,7 @@ int tolongblock(struct ireq *iq)
                 return ERR_NOMASTER;
 
             /* need to be master for this, so send it to the master */
+            log_forwarded_block(iq, mstr, "longblock");
             return forward_longblock_to_master(iq, &blkstate, mstr);
         }
     }
@@ -2159,6 +2182,7 @@ int toblock(struct ireq *iq)
                 return ERR_NOMASTER;
 
             /* need to be master for this, so send it to the master */
+            log_forwarded_block(iq, mstr, "block");
             return forward_block_to_master(iq, &blkstate, mstr);
         }
     }
@@ -3041,6 +3065,9 @@ static int toblock_main_int(struct javasp_trans_state *javasp_trans_handle, stru
     if (iq->opcode == OP_FWD_BLOCK || iq->opcode == OP_FWD_LBLOCK || iq->opcode == OP_FWD_BLOCK_LE) {
         /* this was forwarded from a replicant */
         source_host = p_blkstate->source_host;
+    } else if (iq->sorese && iq->frommach) {
+        /* a write from a replicant's sql session: rep-sync source waits for it */
+        source_host = iq->frommach;
     } else {
         /* this is considered local block op */
         source_host = gbl_myhostname;

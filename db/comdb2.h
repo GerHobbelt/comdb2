@@ -482,17 +482,7 @@ enum RECORD_WRITE_TYPES {
 enum RECOVER_DEADLOCK_FLAGS {
     RECOVER_DEADLOCK_PTRACE = 0x00000001,
     RECOVER_DEADLOCK_FORCE_FAIL = 0x00000002,
-    RECOVER_DEADLOCK_IGNORE_DESIRED = 0x00000004,
-    /* Release page locks only: close the bdb cursors (which drops their page
-     * locks, since these cursors are opened on a bare lockerid with no txn, so
-     * __db_lput releases at close) but keep the curtran.  The curtran's
-     * lockerid owns the table locks, so those are RETAINED -- a schema change
-     * cannot slip in, because its transaction is replayed on the replicant by
-     * __lock_get_list() acquiring the master-recorded lock set, which includes
-     * the table write lock and therefore blocks against our table read lock.
-     * Skips put_curtran/get_curtran (and hence the cursor repositioning and
-     * lock re-acquisition those imply). */
-    RECOVER_DEADLOCK_PAGELOCKS_ONLY = 0x00000008
+    RECOVER_DEADLOCK_IGNORE_DESIRED= 0x00000004
 };
 
 enum CURTRAN_FLAGS { CURTRAN_RECOVERY = 0x00000001 };
@@ -1290,6 +1280,14 @@ struct osql_sess {
     int nops;         /* if no error, how many updated rows were performed */
     int rcout;        /* store here the block proc main error */
 
+    /* Diagnostic, for comdb2_active_osqls; absent unless the client sent them.
+     * Read unlocked by the collector, so clnt_taskname is set-once. */
+    char *clnt_taskname;
+    int clnt_pid;
+    unsigned char fingerprint[16];
+    int have_fingerprint;
+    uint32_t client_id; /* hash of uuid/rqid; joins comdb2_locks.client_id */
+
     int verify_retries; /* how many times we verify retried this one */
     blocksql_tran_t *tran;
     LISTC_T(struct schema_change_type) scs; /* schema changes in session */
@@ -1501,8 +1499,8 @@ struct ireq {
     int comdbg_flags;
     int64_t timestamp;
     void (*ipc_sndbak)(struct ireq *, int rc, int len);
-    // note: these are transient: they are valid when the ireq is being used
-    // in an inline call to handle_buf
+    // note: these are transient: they are valid only while the ireq is
+    // being handled
     void *authdata;
     char *argv0;
     char *origin_argv0;
@@ -1727,6 +1725,9 @@ extern int gbl_thd_linger;   /* number of seconds for threads to linger */
 extern char *gbl_myhostname; /* my hostname */
 extern struct interned_string *gbl_myhostname_interned;
 extern char *gbl_machine_class; /* my machine class */
+/* 0: enforce the "cluster with" remote policy, warn about the hosts the
+ * cluster allow list would reject.  1: enforce the cluster allow list. */
+extern int gbl_enforce_cluster_allow_list;
 extern struct in_addr gbl_myaddr;   /* my IPV4 address */
 extern int gbl_mynodeid;     /* node number, for backwards compatibility */
 extern pid_t gbl_mypid;      /* my pid */
@@ -2022,13 +2023,10 @@ int handle_buf_main(
                      // type
     int luxref, unsigned long long rqid, void (*iq_setup_func)(struct ireq*, void *setup_data));
 
-int handle_buf_main2(struct dbenv *dbenv, COMDB2BUF *sb, const uint8_t *p_buf,
-                     const uint8_t *p_buf_end, int debug, char *frommach,
-                     int frompid, char *fromtask, osql_sess_t *sorese,
-                     int qtype, void *data_hndl, int luxref,
-                     unsigned long long rqid, void *p_sinfo, intptr_t curswap,
-                     int comdbg_flags, void (*iq_setup_func)(struct ireq*, void *setup_data), 
-                     void *setup_data, int doinline, void* authdata);
+int handle_buf_main2(struct dbenv *dbenv, COMDB2BUF *sb, const uint8_t *p_buf, const uint8_t *p_buf_end, int debug,
+                     char *frommach, int frompid, char *fromtask, osql_sess_t *sorese, int qtype, void *data_hndl,
+                     int luxref, unsigned long long rqid, void *p_sinfo, intptr_t curswap, int comdbg_flags,
+                     void (*iq_setup_func)(struct ireq *, void *setup_data), void *setup_data, void *authdata);
 
 int handle_buf(struct dbenv *dbenv, uint8_t *p_buf, const uint8_t *p_buf_end,
                int debug, char *frommach); /* 040307dh: 64bits */
@@ -2726,8 +2724,6 @@ void dbgtrace(int, char *, ...);
 int get_sqlite_entry_size(struct sql_thread *thd, int n);
 void *get_sqlite_entry(struct sql_thread *thd, int n);
 struct dbtable *get_sqlite_db(struct sql_thread *thd, int iTable, int *ixnum);
-/* table name for a rootpage; safe to use after the table has been dropped */
-const char *get_sqlite_tblname(struct sql_thread *thd, int iTable);
 
 int schema_var_size(struct schema *sc);
 int handle_ireq(struct ireq *iq);
@@ -3521,6 +3517,7 @@ void set_odh_options_tran(dbtable *db, tran_type *tran);
 void transfer_db_settings(dbtable *olddb, dbtable *newdb);
 int reload_after_bulkimport(dbtable *, tran_type *);
 int reload_db_tran(dbtable *, tran_type *);
+int32_t comdb2_reload_schemas_gen(void);
 int debug_this_request(int until);
 
 extern int gbl_disable_stable_for_ipu;
@@ -3764,11 +3761,6 @@ void csc2_free_all(void);
 int fdb_default_ver_set(int val);
 int fdb_push_write_set(int val);
 int fdb_push_set(int val);
-
-/* hack to temporary allow bools on production stage */
-void csc2_allow_bools(void);
-void csc2_disallow_bools(void);
-int csc2_used_bools(void);
 
 /* Skip spaces and tabs, requires at least one space */
 static inline char *skipws(char *str)

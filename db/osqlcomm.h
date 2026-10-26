@@ -75,6 +75,13 @@ int osql_send_fingerprint(const char *host, unsigned long long rqid, uuid_t uuid
                           int type);
 
 /**
+ * Send CLIENTINFO op
+ * Names the client (taskname, pid) for comdb2_active_osqls on the master.
+ */
+int osql_send_clientinfo(const char *host, unsigned long long rqid, uuid_t uuid, const char *taskname, int pid,
+                         int type);
+
+/**
  * Send INDEX op
  * It handles remote/local connectivity
  *
@@ -400,7 +407,7 @@ int osql_process_message_decom(char *host);
  *   - upgrade records
  *  And wait for reply inline.
  */
-int offload_comm_send_blockreq(char *host, void *rqid, void *buf, int buflen);
+int offload_comm_send_blockreq(char *host, void *slock, void *buf, int buflen);
 
 /* Reply to offload block request. */
 int offload_comm_send_blockreply(char *host, unsigned long long rqid, void *buf,

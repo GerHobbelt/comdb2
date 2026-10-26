@@ -1392,6 +1392,9 @@ void bdb_fingerprint_rtstats_set_apply(const unsigned char *fingerprint, size_t 
 /* Declare a role with no fingerprint, so work that has none is still
  * attributable. Pairs with bdb_fingerprint_rtstats_clear(). */
 void bdb_fingerprint_rtstats_set_role(int role);
+/* Name the client this thread works for; 0 is unknown. Stamped onto locks as
+ * comdb2_locks.client_id. Also pairs with bdb_fingerprint_rtstats_clear(). */
+void bdb_fingerprint_rtstats_set_client_id(uint32_t client_id);
 void bdb_fingerprint_rtstats_clear(void);
 int bdb_fingerprint_rtstats_get(const unsigned char *fingerprint, size_t fplen,
                                 uint64_t counts[BDB_FINGERPRINT_RTSTATS_NCOUNTS]);
@@ -1404,6 +1407,23 @@ void bdb_fingerprint_rtstats_foreach(bdb_fingerprint_rtstats_enum_fn fn, void *a
 extern int gbl_log_fingerprint;
 int bdb_llog_fingerprint_tran(bdb_state_type *bdb_state, tran_type *tran, const unsigned char *fingerprint,
                               int *bdberr);
+
+/* Log the client behind this txn so replicants can report it in
+ * comdb2_replication. Caller gates on gbl_log_clientinfo. */
+extern int gbl_log_clientinfo;
+int bdb_llog_clientinfo_tran(bdb_state_type *bdb_state, tran_type *tran, const char *taskname, const char *host,
+                             int pid, int *bdberr);
+
+/* Longest taskname/host comdb2_replication keeps; longer is truncated. */
+#define BDB_CLIENTINFO_STRSZ 64
+
+/* One callback per replication thread currently applying. taskname/host are
+ * NULL when the txn was logged without them, as is fingerprint; client_id is
+ * then 0. */
+typedef void (*bdb_replication_enum_fn)(void *arg, uint64_t tid, const char *taskname, const char *host, int pid,
+                                        uint32_t client_id, const uint8_t *fingerprint, uint32_t lsn_file,
+                                        uint32_t lsn_offset);
+void bdb_replication_foreach(bdb_replication_enum_fn fn, void *arg);
 
 /* Format and print the thread stats.  printfn() is a function which accepts
  * a line to print (\n\0 terminated) and a context pointer. Its return value
@@ -2526,22 +2546,8 @@ int bdb_queuedb_has_seq(bdb_state_type *);
 void dispatch_waiting_clients(void);
 
 struct sqlclntstate;
-typedef enum {
-    RLOCKS_REASON_SI_LOCKWAIT,  /* page lock waiter on SI/serial session */
-    RLOCKS_REASON_LOCKWAIT,     /* page lock waiter on non-SI session */
-    RLOCKS_REASON_RANDOM,       /* random release (testing) */
-    RLOCKS_REASON_LOCK_DESIRED, /* global BDB write lock desired */
-    RLOCKS_REASON_EMIT_ROW,     /* waiters at row emit */
-    RLOCKS_REASON_LONG_REPWAIT, /* long rep wait at row emit */
-    RLOCKS_REASON_SLOW_READER,  /* slow reader */
-} rlocks_reason_t;
-int release_locks_int(rlocks_reason_t reason, const char *func, int line, struct sqlclntstate *, uint32_t rd_flags);
-/* full release: drops page locks AND the curtran (hence table locks) */
-#define release_locks(reason) release_locks_int(reason, __func__, __LINE__, NULL, 0)
-/* narrow release: drops page locks but keeps the curtran, so table locks are
- * retained and a schema change cannot run inside the window (see
- * RECOVER_DEADLOCK_PAGELOCKS_ONLY) */
-#define release_pagelocks(reason) release_locks_int(reason, __func__, __LINE__, NULL, RECOVER_DEADLOCK_PAGELOCKS_ONLY)
+int release_locks_int(const char *trace, const char *func, int line, struct sqlclntstate *);
+#define release_locks(trace) release_locks_int(trace, __func__, __LINE__, NULL)
 
 int bdb_keylen(bdb_state_type *bdb_state, int ixnum);
 

@@ -43,6 +43,7 @@ add_library(sqlite
   ext/comdb2/query_plans.c
   ext/comdb2/queues.c
   ext/comdb2/repl_stats.c
+  ext/comdb2/replication.c
   ext/comdb2/repnetqueue.c
   ext/comdb2/ruleset.c
   ext/comdb2/sample_queries.c
@@ -75,6 +76,7 @@ add_library(sqlite
   ext/comdb2/views.c
   ext/comdb2/fdb.c
   ext/comdb2/schemaversions.c
+  ext/comdb2/schemas.c
   ext/misc/carray.c
   ext/misc/completion.c
   ext/misc/regexp.c

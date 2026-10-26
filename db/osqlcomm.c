@@ -58,6 +58,7 @@
 #include "eventlog.h"
 #include <disttxn.h>
 #include "fingerprint.h"
+#include <openssl/rand.h>
 
 #define MAX_CLUSTER REPMAX
 
@@ -1825,6 +1826,88 @@ static uint8_t *osqlcomm_fingerprint_uuid_rpl_type_put(const osql_fingerprint_rp
     return p_buf;
 }
 
+/* Who is driving this transaction, for comdb2_active_osqls on the master. The
+ * taskname is not null-terminated here; the rest follows the message (OSQL_USEDB). */
+typedef struct osql_clientinfo {
+    int pid;
+    int tasknamelen;  /* including trailing 0 */
+    char taskname[8]; /* alignment: keeps the rpl types a multiple of 8 */
+} osql_clientinfo_t;
+
+enum { OSQLCOMM_CLIENTINFO_TYPE_LEN = 4 + 4 + 8 };
+
+BB_COMPILE_TIME_ASSERT(osqlcomm_clientinfo_type_len, sizeof(osql_clientinfo_t) == OSQLCOMM_CLIENTINFO_TYPE_LEN);
+
+static uint8_t *osqlcomm_clientinfo_type_put(const osql_clientinfo_t *p_osql_clientinfo, uint8_t *p_buf,
+                                             const uint8_t *p_buf_end)
+{
+    if (p_buf_end < p_buf || OSQLCOMM_CLIENTINFO_TYPE_LEN > p_buf_end - p_buf)
+        return NULL;
+
+    p_buf = buf_put(&(p_osql_clientinfo->pid), sizeof(p_osql_clientinfo->pid), p_buf, p_buf_end);
+    p_buf = buf_put(&(p_osql_clientinfo->tasknamelen), sizeof(p_osql_clientinfo->tasknamelen), p_buf, p_buf_end);
+    p_buf = buf_no_net_put(&(p_osql_clientinfo->taskname), sizeof(p_osql_clientinfo->taskname), p_buf, p_buf_end);
+
+    return p_buf;
+}
+
+static const uint8_t *osqlcomm_clientinfo_type_get(osql_clientinfo_t *p_osql_clientinfo, const uint8_t *p_buf,
+                                                   const uint8_t *p_buf_end)
+{
+    if (p_buf_end < p_buf || OSQLCOMM_CLIENTINFO_TYPE_LEN > p_buf_end - p_buf)
+        return NULL;
+
+    p_buf = buf_get(&(p_osql_clientinfo->pid), sizeof(p_osql_clientinfo->pid), p_buf, p_buf_end);
+    p_buf = buf_get(&(p_osql_clientinfo->tasknamelen), sizeof(p_osql_clientinfo->tasknamelen), p_buf, p_buf_end);
+    /* stop before the taskname and return it in place, as usedb does */
+
+    return p_buf;
+}
+
+typedef struct osql_clientinfo_rpl {
+    osql_rpl_t hd;
+    osql_clientinfo_t dt;
+} osql_clientinfo_rpl_t;
+
+enum { OSQLCOMM_CLIENTINFO_RPL_TYPE_LEN = OSQLCOMM_RPL_TYPE_LEN + OSQLCOMM_CLIENTINFO_TYPE_LEN };
+
+BB_COMPILE_TIME_ASSERT(osqlcomm_clientinfo_rpl_type_len,
+                       sizeof(osql_clientinfo_rpl_t) == OSQLCOMM_CLIENTINFO_RPL_TYPE_LEN);
+
+static uint8_t *osqlcomm_clientinfo_rpl_type_put(const osql_clientinfo_rpl_t *p_clientinfo_rpl, uint8_t *p_buf,
+                                                 uint8_t *p_buf_end)
+{
+    if (p_buf_end < p_buf || OSQLCOMM_CLIENTINFO_RPL_TYPE_LEN > (p_buf_end - p_buf))
+        return NULL;
+
+    p_buf = osqlcomm_rpl_type_put(&(p_clientinfo_rpl->hd), p_buf, p_buf_end);
+    p_buf = osqlcomm_clientinfo_type_put(&(p_clientinfo_rpl->dt), p_buf, p_buf_end);
+
+    return p_buf;
+}
+
+typedef struct osql_clientinfo_rpl_uuid {
+    osql_uuid_rpl_t hd;
+    osql_clientinfo_t dt;
+} osql_clientinfo_rpl_uuid_t;
+
+enum { OSQLCOMM_CLIENTINFO_RPL_UUID_TYPE_LEN = OSQLCOMM_UUID_RPL_TYPE_LEN + OSQLCOMM_CLIENTINFO_TYPE_LEN };
+
+BB_COMPILE_TIME_ASSERT(osqlcomm_clientinfo_rpl_uuid_type_len,
+                       sizeof(osql_clientinfo_rpl_uuid_t) == OSQLCOMM_CLIENTINFO_RPL_UUID_TYPE_LEN);
+
+static uint8_t *osqlcomm_clientinfo_uuid_rpl_type_put(const osql_clientinfo_rpl_uuid_t *p_clientinfo_uuid_rpl,
+                                                      uint8_t *p_buf, uint8_t *p_buf_end)
+{
+    if (p_buf_end < p_buf || OSQLCOMM_CLIENTINFO_RPL_UUID_TYPE_LEN > (p_buf_end - p_buf))
+        return NULL;
+
+    p_buf = osqlcomm_uuid_rpl_type_put(&(p_clientinfo_uuid_rpl->hd), p_buf, p_buf_end);
+    p_buf = osqlcomm_clientinfo_type_put(&(p_clientinfo_uuid_rpl->dt), p_buf, p_buf_end);
+
+    return p_buf;
+}
+
 typedef struct osql_index {
     unsigned long long seq;
     int ixnum;
@@ -3464,6 +3547,7 @@ static void net_block_reply(void *hndl, void *uptr, char *fromhost,
                             struct interned_string *frominterned,
                             int usertype, void *dtap, int dtalen,
                             uint8_t is_tcp);
+static void net_block_table_init(void);
 
 static void net_snap_uid_req(void *hndl, void *uptr, char *fromhost,
                              struct interned_string *frominterned,
@@ -3609,6 +3693,7 @@ int osql_comm_init(struct dbenv *dbenv)
     net_set_callback_data(tmp->handle_sibling, dbenv->bdb_env);
 
     /* remote blocksql request handler. */
+    net_block_table_init();
     net_register_handler(tmp->handle_sibling, NET_BLOCK_REQ, "block_req",
                          net_block_req);
     net_register_handler(tmp->handle_sibling, NET_BLOCK_REPLY, "block_reply",
@@ -3657,16 +3742,100 @@ typedef struct net_block_msg {
     char data[1];
 } net_block_msg_t;
 
-int offload_comm_send_blockreq(char *host, void *rqid, void *buf, int buflen)
+typedef struct net_block_ent {
+    unsigned long long handle; /* key */
+    struct buf_lock_t *slock;  /* value */
+    const char *host;          /* node we sent to; interned, never freed */
+} net_block_ent_t;
+
+/* Outstanding forwarded block requests, keyed by the random handle we put on
+   the wire in place of the buf_lock_t address we used to send.  A reply is
+   accepted only if it matches a request we sent, and comes from the node we
+   sent it to.
+
+   Entries are removed on reply, or when the send fails.  If no reply ever
+   comes the entry leaks, as the buf_lock_t already did before this. */
+static hash_t *net_block_rqs;
+static pthread_mutex_t net_block_mtx = PTHREAD_MUTEX_INITIALIZER;
+
+static void net_block_table_init(void)
+{
+    net_block_rqs = hash_init_o(offsetof(net_block_ent_t, handle), sizeof(unsigned long long));
+    if (!net_block_rqs) {
+        logmsg(LOGMSG_FATAL, "%s: error init hash\n", __func__);
+        abort();
+    }
+}
+
+/* Returns the handle to send on the wire, or 0 on failure. */
+static unsigned long long net_block_table_insert(void *slock, const char *host)
+{
+    net_block_ent_t *ent = calloc(1, sizeof(*ent));
+    if (!ent) {
+        logmsg(LOGMSG_ERROR, "%s: calloc error\n", __func__);
+        return 0;
+    }
+    ent->slock = slock;
+    ent->host = host;
+
+    if (RAND_bytes((unsigned char *)&ent->handle, sizeof(ent->handle)) != 1) {
+        logmsg(LOGMSG_ERROR, "%s: RAND_bytes failed\n", __func__);
+        free(ent);
+        return 0;
+    }
+
+    Pthread_mutex_lock(&net_block_mtx);
+    /* handle 0 is reserved so a zero-filled message can never match */
+    if (ent->handle == 0 || hash_find_readonly(net_block_rqs, &ent->handle) != NULL) {
+        Pthread_mutex_unlock(&net_block_mtx);
+        logmsg(LOGMSG_ERROR, "%s: unusable handle %llu\n", __func__, ent->handle);
+        free(ent);
+        return 0;
+    }
+    hash_add(net_block_rqs, ent);
+    Pthread_mutex_unlock(&net_block_mtx);
+
+    return ent->handle;
+}
+
+/* find and retire in a single critical section; second caller gets NULL.
+   A non-NULL host must match the node the request was sent to; on mismatch
+   the entry stays, so a stray message cannot cancel a real request. */
+static struct buf_lock_t *net_block_table_find_and_remove(unsigned long long handle, const char *host)
+{
+    struct buf_lock_t *slock = NULL;
+    Pthread_mutex_lock(&net_block_mtx);
+    net_block_ent_t *ent = hash_find(net_block_rqs, &handle);
+    if (ent && (!host || strcmp(host, ent->host) == 0)) {
+        hash_del(net_block_rqs, ent);
+        slock = ent->slock;
+        free(ent);
+    }
+    Pthread_mutex_unlock(&net_block_mtx);
+    return slock;
+}
+
+int offload_comm_send_blockreq(char *host, void *slock, void *buf, int buflen)
 {
     int rc = 0;
     int len = buflen + sizeof(net_block_msg_t);
     net_block_msg_t *net_msg = malloc(len);
-    net_msg->rqid = (unsigned long long)rqid;
+    if (!net_msg)
+        return -1;
+    unsigned long long handle = net_block_table_insert(slock, host);
+    if (handle == 0) {
+        free(net_msg);
+        return -1;
+    }
+    net_msg->rqid = handle;
     net_msg->datalen = buflen;
     memcpy(net_msg->data, buf, buflen);
     rc = offload_net_send(host, NET_BLOCK_REQ, net_msg, len, 1, NULL, 0);
     free(net_msg);
+    /* No reply will arrive for a request we failed to send; retire the entry
+       so it does not sit in the table forever. */
+    if (rc != 0)
+        (void)net_block_table_find_and_remove(handle, NULL);
     return rc;
 }
 
@@ -3714,11 +3883,35 @@ static void net_block_reply(void *hndl, void *uptr, char *fromhost,
                             int usertype, void *dtap, int dtalen,
                             uint8_t is_tcp)
 {
+    const size_t header_len = offsetof(net_block_msg_t, data);
+
+    if (dtap == NULL || dtalen < 0 || (size_t)dtalen < header_len) {
+        logmsg(LOGMSG_ERROR, "%s: invalid block reply message length %d\n", __func__, dtalen);
+        return;
+    }
 
     net_block_msg_t *net_msg = dtap;
-    /* using p_slock pointer as the request id now, this contains info about
-     * socket request.*/
-    struct buf_lock_t *p_slock = (struct buf_lock_t *)net_msg->rqid;
+    int datalen = net_msg->datalen;
+    size_t available = (size_t)dtalen - header_len;
+
+    /* MAX_BUFFER_SIZE bounds the memcpy into p_slock->bigbuf below, which is a
+       pool block of exactly that size. */
+    if (datalen < 0 || (size_t)datalen > available || (size_t)datalen > MAX_BUFFER_SIZE) {
+        logmsg(LOGMSG_ERROR, "%s: invalid block reply payload length %d\n", __func__, datalen);
+        return;
+    }
+
+    /* The rqid is an opaque handle issued by net_block_table_insert(); it is
+       valid only if we have an outstanding request under it to this sender.
+       Anything else is unsolicited or a replay of a reply we already consumed. */
+    struct buf_lock_t *p_slock = NULL;
+    if (fromhost)
+        p_slock = net_block_table_find_and_remove(net_msg->rqid, fromhost);
+    if (!p_slock) {
+        logmsg(LOGMSG_ERROR, "%s: no outstanding request for rqid %llu from %s\n", __func__, net_msg->rqid,
+               fromhost ? fromhost : "localhost");
+        return;
+    }
     {
         Pthread_mutex_lock(&p_slock->req_lock);
         if (p_slock->reply_state == REPLY_STATE_DISCARD) {
@@ -3824,6 +4017,7 @@ int osql_comm_is_done(osql_sess_t *sess, int type, char *rpl, int rpllen,
     /* Diagnostic only: must not mark the session delayed, or every insert
      * loses the no-constraints fast path in osql_process_packet. */
     case OSQL_FINGERPRINT:
+    case OSQL_CLIENTINFO:
         break;
     case OSQL_DONE_SNAP:
         osql_extract_snap_info(sess, rpl, rpllen);
@@ -4298,6 +4492,76 @@ int osql_send_fingerprint(const char *host, unsigned long long rqid, uuid_t uuid
     }
 
     rc = offload_net_send(host, type, &buf, msglen, 0, NULL, 0);
+
+    if (rc)
+        logmsg(LOGMSG_ERROR, "%s offload_net_send returns rc=%d\n", __func__, rc);
+
+    return rc;
+}
+
+/**
+ * Send OSQL_CLIENTINFO op: names the client driving this transaction, so
+ * comdb2_active_osqls can report it on the master. Sent once per transaction.
+ */
+int osql_send_clientinfo(const char *host, unsigned long long rqid, uuid_t uuid, const char *taskname, int pid,
+                         int type)
+{
+    int tasknamelen = strlen(taskname) + 1; /* including trailing 0 */
+    int msglen;
+    int sent;
+    int rc = 0;
+
+    uint8_t buf[(int)OSQLCOMM_CLIENTINFO_RPL_UUID_TYPE_LEN > (int)OSQLCOMM_CLIENTINFO_RPL_TYPE_LEN
+                    ? OSQLCOMM_CLIENTINFO_RPL_UUID_TYPE_LEN
+                    : OSQLCOMM_CLIENTINFO_RPL_TYPE_LEN];
+
+    if (check_master(host))
+        return OSQL_SEND_ERROR_WRONGMASTER;
+
+    if (rqid == OSQL_RQID_USE_UUID) {
+        osql_clientinfo_rpl_uuid_t ci_uuid_rpl = {{0}};
+        uint8_t *p_buf = buf;
+        uint8_t *p_buf_end = (p_buf + OSQLCOMM_CLIENTINFO_RPL_UUID_TYPE_LEN);
+
+        sent = sizeof(ci_uuid_rpl.dt.taskname);
+        msglen = OSQLCOMM_CLIENTINFO_RPL_UUID_TYPE_LEN;
+
+        ci_uuid_rpl.hd.type = OSQL_CLIENTINFO;
+        comdb2uuidcpy(ci_uuid_rpl.hd.uuid, uuid);
+        ci_uuid_rpl.dt.pid = pid;
+        ci_uuid_rpl.dt.tasknamelen = tasknamelen;
+        /* taskname field needs to be NOT null-terminated if > than 8 chars */
+        strncpy(ci_uuid_rpl.dt.taskname, taskname, sizeof(ci_uuid_rpl.dt.taskname));
+
+        if (!(p_buf = osqlcomm_clientinfo_uuid_rpl_type_put(&ci_uuid_rpl, p_buf, p_buf_end))) {
+            logmsg(LOGMSG_ERROR, "%s:%s returns NULL\n", __func__, "osqlcomm_clientinfo_uuid_rpl_type_put");
+            return -1;
+        }
+        type = osql_net_type_to_net_uuid_type(NET_OSQL_SOCK_RPL);
+    } else {
+        osql_clientinfo_rpl_t ci_rpl = {{0}};
+        uint8_t *p_buf = buf;
+        uint8_t *p_buf_end = (p_buf + OSQLCOMM_CLIENTINFO_RPL_TYPE_LEN);
+
+        sent = sizeof(ci_rpl.dt.taskname);
+        msglen = OSQLCOMM_CLIENTINFO_RPL_TYPE_LEN;
+
+        ci_rpl.hd.type = OSQL_CLIENTINFO;
+        ci_rpl.hd.sid = rqid;
+        ci_rpl.dt.pid = pid;
+        ci_rpl.dt.tasknamelen = tasknamelen;
+        /* taskname field needs to be NOT null-terminated if > than 8 chars */
+        strncpy(ci_rpl.dt.taskname, taskname, sizeof(ci_rpl.dt.taskname));
+
+        if (!(p_buf = osqlcomm_clientinfo_rpl_type_put(&ci_rpl, p_buf, p_buf_end))) {
+            logmsg(LOGMSG_ERROR, "%s:%s returns NULL\n", __func__, "osqlcomm_clientinfo_rpl_type_put");
+            return -1;
+        }
+    }
+
+    /* taskname field is not null-terminated -- send rest of taskname */
+    rc = offload_net_send(host, type, &buf, msglen, 0, (tasknamelen > sent) ? (char *)taskname + sent : NULL,
+                          (tasknamelen > sent) ? tasknamelen - sent : 0);
 
     if (rc)
         logmsg(LOGMSG_ERROR, "%s offload_net_send returns rc=%d\n", __func__, rc);
@@ -7810,12 +8074,46 @@ done_delete:
         /* Arm this thread; cleared once the session finishes applying. */
         bdb_fingerprint_rtstats_set_write(dt.fingerprint, FINGERPRINTSZ, fingerprint_has_main_entry(dt.fingerprint));
 
+        /* Latch the most recent one for comdb2_active_osqls. */
+        if (iq->sorese)
+            osql_sess_set_fingerprint(iq->sorese, dt.fingerprint);
+
         /* Relay to the replicants, which redo this work from the log. Purely
          * diagnostic, so a failure here must not fail the transaction. */
         if (gbl_log_fingerprint && trans) {
             int fingerprint_bdberr = 0;
             if (bdb_llog_fingerprint_tran(thedb->bdb_env, trans, dt.fingerprint, &fingerprint_bdberr) != 0) {
                 logmsg(LOGMSG_ERROR, "%s: failed to log fingerprint, bdberr %d\n", __func__, fingerprint_bdberr);
+            }
+        }
+    } break;
+
+    case OSQL_CLIENTINFO: {
+        osql_clientinfo_t dt = {0};
+        const uint8_t *p_buf_end = p_buf + sizeof(osql_clientinfo_t);
+        if (p_buf_end > p_msg_end)
+            goto badmsg;
+
+        /* taskname is returned in place and runs past the fixed part, so bound
+         * it against the whole message -- as OSQL_USEDB does for tablename. */
+        const char *taskname = (const char *)osqlcomm_clientinfo_type_get(&dt, p_buf, p_buf_end);
+        if (taskname == NULL)
+            goto badmsg;
+        if (dt.tasknamelen <= 0 || dt.tasknamelen > p_msg_end - (const uint8_t *)taskname ||
+            taskname[dt.tasknamelen - 1] != '\0')
+            goto badmsg;
+
+        /* Purely diagnostic; never fails the transaction. */
+        if (iq->sorese)
+            osql_sess_set_clientinfo(iq->sorese, taskname, dt.pid);
+
+        /* Relay to the replicants for comdb2_replication. The origin host comes
+         * from the session -- the replicant has no other way to learn it. */
+        if (gbl_log_clientinfo && trans) {
+            int clientinfo_bdberr = 0;
+            const char *host = (iq->sorese && iq->sorese->target_host) ? iq->sorese->target_host : "";
+            if (bdb_llog_clientinfo_tran(thedb->bdb_env, trans, taskname, host, dt.pid, &clientinfo_bdberr) != 0) {
+                logmsg(LOGMSG_ERROR, "%s: failed to log clientinfo, bdberr %d\n", __func__, clientinfo_bdberr);
             }
         }
     } break;

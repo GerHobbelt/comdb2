@@ -69,6 +69,7 @@ struct comdb2_metrics_store {
     double queue_depth;
     double concurrent_sql;
     double concurrent_connections;
+    int64_t active_connections;
     int64_t ismaster;
     uint64_t num_sc_done;
     int64_t last_checkpoint_ms;
@@ -119,6 +120,13 @@ struct comdb2_metrics_store {
     int64_t inmem_repdb_memory;
     int64_t physrep_metadb_sql_count;
     int64_t physrep_no_viable_source;
+    int64_t forwarded_block_reqs;
+    int64_t rep_logbytes_last_minute;
+    int64_t sql_socksql_requests;
+    int64_t sql_read_committed_requests;
+    int64_t sql_serializable_requests;
+    int64_t sql_snapshot_requests;
+    int64_t sql_snapshot_asof_requests;
 
     int64_t page_reads;
     int64_t page_writes;
@@ -171,6 +179,8 @@ static struct comdb2_metrics_store stats;
   Please keep'em sorted.
 */
 comdb2_metric gbl_metrics[] = {
+    {"active_connections", "Number of client connections queued, running, or idle in a transaction", STATISTIC_INTEGER,
+     STATISTIC_COLLECTION_TYPE_LATEST, &stats.active_connections, NULL},
     {"cache_hits", "Buffer pool hits", STATISTIC_INTEGER, STATISTIC_COLLECTION_TYPE_CUMULATIVE, &stats.cache_hits,
      NULL},
     {"cache_misses", "Buffer pool misses", STATISTIC_INTEGER, STATISTIC_COLLECTION_TYPE_CUMULATIVE, &stats.cache_misses,
@@ -336,6 +346,21 @@ comdb2_metric gbl_metrics[] = {
      STATISTIC_COLLECTION_TYPE_CUMULATIVE, &stats.physrep_metadb_sql_count, NULL},
     {"physrep_no_viable_source", "This physical replicant found no source retaining logs that cover its LSN",
      STATISTIC_INTEGER, STATISTIC_COLLECTION_TYPE_LATEST, &stats.physrep_no_viable_source, NULL},
+    {"forwarded_block_reqs", "Number of tagged write requests forwarded from a replicant to the master",
+     STATISTIC_INTEGER, STATISTIC_COLLECTION_TYPE_CUMULATIVE, &stats.forwarded_block_reqs, NULL},
+    {"rep_logbytes_last_minute", "Log bytes applied by this replicant over the last minute", STATISTIC_INTEGER,
+     STATISTIC_COLLECTION_TYPE_LATEST, &stats.rep_logbytes_last_minute, NULL},
+    {"sql_socksql_requests", "Number of client sql requests run at socksql isolation", STATISTIC_INTEGER,
+     STATISTIC_COLLECTION_TYPE_CUMULATIVE, &stats.sql_socksql_requests, NULL},
+    {"sql_read_committed_requests", "Number of client sql requests run at read committed isolation", STATISTIC_INTEGER,
+     STATISTIC_COLLECTION_TYPE_CUMULATIVE, &stats.sql_read_committed_requests, NULL},
+    {"sql_serializable_requests", "Number of client sql requests run at serializable isolation", STATISTIC_INTEGER,
+     STATISTIC_COLLECTION_TYPE_CUMULATIVE, &stats.sql_serializable_requests, NULL},
+    {"sql_snapshot_requests", "Number of client sql requests run at snapshot isolation", STATISTIC_INTEGER,
+     STATISTIC_COLLECTION_TYPE_CUMULATIVE, &stats.sql_snapshot_requests, NULL},
+    {"sql_snapshot_asof_requests",
+     "Number of point-in-time (BEGIN TRANSACTION AS OF) snapshot or serializable transactions", STATISTIC_INTEGER,
+     STATISTIC_COLLECTION_TYPE_CUMULATIVE, &stats.sql_snapshot_asof_requests, NULL},
     {"page_reads", "Total page reads", STATISTIC_INTEGER, STATISTIC_COLLECTION_TYPE_CUMULATIVE, &stats.page_reads,
      NULL},
     {"page_writes", "Total page writes", STATISTIC_INTEGER, STATISTIC_COLLECTION_TYPE_CUMULATIVE, &stats.page_writes,
@@ -463,6 +488,13 @@ extern int64_t gbl_incoherent_slow_skips;
 extern int64_t gbl_inmem_repdb_memory;
 extern int64_t gbl_physrep_metadb_sql_count;
 extern int gbl_physrep_no_viable_source;
+extern int64_t gbl_forwarded_block_reqs;
+extern int64_t gbl_rep_logbytes;
+extern int64_t gbl_sql_socksql_requests;
+extern int64_t gbl_sql_read_committed_requests;
+extern int64_t gbl_sql_serializable_requests;
+extern int64_t gbl_sql_snapshot_requests;
+extern int64_t gbl_sql_snapshot_asof_requests;
 
 static void update_sqllogfill_metrics()
 {
@@ -561,6 +593,37 @@ static void update_weighted_standing_queue_metrics(void)
         weighted_queue_start_time = time(NULL);
 }
 
+/* Ring of (time, gbl_rep_logbytes) samples taken by update_metrics() */
+#define LOGBYTES_SAMPLES 64
+static struct {
+    time_t time;
+    int64_t bytes;
+} logbytes_samples[LOGBYTES_SAMPLES];
+static int logbytes_next = 0;
+static int64_t rep_logbytes_last_minute = 0;
+
+static void update_rep_logbytes_metrics(void)
+{
+    time_t now = time(NULL);
+    int64_t bytes = ATOMIC_LOAD64(gbl_rep_logbytes);
+    int64_t base = bytes;
+
+    /* Baseline is the newest sample at least 60s old, else the oldest we have */
+    for (int i = 1; i <= LOGBYTES_SAMPLES; i++) {
+        int idx = (logbytes_next - i + LOGBYTES_SAMPLES) % LOGBYTES_SAMPLES;
+        if (logbytes_samples[idx].time == 0)
+            break;
+        base = logbytes_samples[idx].bytes;
+        if (now - logbytes_samples[idx].time >= 60)
+            break;
+    }
+    rep_logbytes_last_minute = bytes - base;
+
+    logbytes_samples[logbytes_next].time = now;
+    logbytes_samples[logbytes_next].bytes = bytes;
+    logbytes_next = (logbytes_next + 1) % LOGBYTES_SAMPLES;
+}
+
 static time_t metrics_standing_queue_time(void);
 
 int refresh_metrics(void)
@@ -587,6 +650,7 @@ int refresh_metrics(void)
     stats.sql_count = gbl_nsql + gbl_nnewsql;
     stats.sql_ssl_count = gbl_nnewsql_ssl;
     stats.current_connections = net_get_num_current_non_appsock_accepts(thedb->handle_sibling) + active_appsock_conns;
+    stats.active_connections = get_active_connections();
 
     rc = bdb_get_lock_counters(thedb->bdb_env, &stats.deadlocks,
                                &stats.locks_aborted, &stats.lockwaits,
@@ -679,6 +743,13 @@ int refresh_metrics(void)
     stats.inmem_repdb_memory = gbl_inmem_repdb_memory;
     stats.physrep_metadb_sql_count = gbl_physrep_metadb_sql_count;
     stats.physrep_no_viable_source = gbl_physrep_no_viable_source;
+    stats.forwarded_block_reqs = gbl_forwarded_block_reqs;
+    stats.rep_logbytes_last_minute = rep_logbytes_last_minute;
+    stats.sql_socksql_requests = gbl_sql_socksql_requests;
+    stats.sql_read_committed_requests = gbl_sql_read_committed_requests;
+    stats.sql_serializable_requests = gbl_sql_serializable_requests;
+    stats.sql_snapshot_requests = gbl_sql_snapshot_requests;
+    stats.sql_snapshot_asof_requests = gbl_sql_snapshot_asof_requests;
     struct global_stats gstats = {0};
 
     global_request_stats(&gstats);
@@ -861,4 +932,5 @@ void update_metrics(void) {
     update_cpu_percent();
     update_standing_queue_time();
     update_weighted_standing_queue_metrics();
+    update_rep_logbytes_metrics();
 }

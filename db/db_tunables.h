@@ -348,6 +348,10 @@ REGISTER_TUNABLE("sleep_after_commitrc_timeout",
                  NULL);
 REGISTER_TUNABLE("debug_sleep_before_prepare", "Sleep for 5 seconds before preparing. (Default: off)", TUNABLE_BOOLEAN,
                  &gbl_debug_sleep_before_prepare, EXPERIMENTAL | INTERNAL, NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("debug_sleep_on_new_commit_gen",
+                 "Sleep this many ms between saving the latest commit lsn and its generation when the generation "
+                 "changes. Holds the log lock, so all log writes stall for the delay. (Default: 0)",
+                 TUNABLE_INTEGER, &gbl_debug_sleep_on_new_commit_gen, EXPERIMENTAL | INTERNAL, NULL, NULL, NULL, NULL);
 #ifdef COMDB2_TEST
 REGISTER_TUNABLE(
     "debug_sleep_in_rollout",
@@ -447,6 +451,12 @@ REGISTER_TUNABLE("early",
                  "point, and reads on that node will either see the records or "
                  "block. (Default: on)",
                  TUNABLE_BOOLEAN, &gbl_early, READONLY | NOARG, NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("enforce_cluster_allow_list",
+                 "Enforce the cluster allow list, which names the hosts and "
+                 "machine groups that may cluster with us. When off, enforce "
+                 "the older cluster remote policy instead and only warn about "
+                 "the hosts the allow list would reject. (Default: off)",
+                 TUNABLE_BOOLEAN, &gbl_enforce_cluster_allow_list, NOARG, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("enable_berkdb_retry_deadlock_bias", NULL, TUNABLE_BOOLEAN,
                  &gbl_enable_berkdb_retry_deadlock_bias, READONLY | NOARG, NULL,
                  NULL, NULL, NULL);
@@ -1201,6 +1211,9 @@ REGISTER_TUNABLE("temptable_limit",
                  "create. (Default: 8192)",
                  TUNABLE_INTEGER, &gbl_temptable_pool_capacity, READONLY, NULL,
                  NULL, NULL, NULL);
+REGISTER_TUNABLE("test_emit_race_delay",
+                 "Delay in seconds before pushing columns (push_clnt_cols) and sending row data (l_send_back_row)",
+                 TUNABLE_INTEGER, &gbl_test_emit_race_delay, READONLY, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("test_tunable_nozero", NULL, TUNABLE_INTEGER, &gbl_test_tunable_nozero,
                  NOZERO, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("test_tunable_int_limit", NULL, TUNABLE_INTEGER, &gbl_test_tunable_int_limit,
@@ -1778,6 +1791,12 @@ REGISTER_TUNABLE("osql_send_fingerprint",
                  "whole cluster is upgraded. (Default: off)",
                  TUNABLE_BOOLEAN, &gbl_osql_send_fingerprint, EXPERIMENTAL | INTERNAL, NULL, NULL, NULL, NULL);
 
+REGISTER_TUNABLE("osql_send_clientinfo",
+                 "Send the client taskname and pid in the osql stream so the "
+                 "master can report them in comdb2_active_osqls. Keep off until "
+                 "the whole cluster is upgraded. (Default: off)",
+                 TUNABLE_BOOLEAN, &gbl_osql_send_clientinfo, EXPERIMENTAL | INTERNAL, NULL, NULL, NULL, NULL);
+
 REGISTER_TUNABLE("log_fingerprint",
                  "Master logs the SQL fingerprint it received in the osql "
                  "stream, so replicants can attribute the page-in I/O they do "
@@ -1788,36 +1807,20 @@ REGISTER_TUNABLE("log_fingerprint",
                  "(Default: off)",
                  TUNABLE_BOOLEAN, &gbl_log_fingerprint, EXPERIMENTAL | INTERNAL, NULL, NULL, NULL, NULL);
 
+REGISTER_TUNABLE("log_clientinfo",
+                 "Master logs the client taskname, host and pid it received in "
+                 "the osql stream, so replicants can report them in "
+                 "comdb2_replication. Requires osql_send_clientinfo. Keep off "
+                 "until the whole cluster is upgraded -- a replicant that does "
+                 "not know the record type aborts -- and turn it off before "
+                 "downgrading any node. (Default: off)",
+                 TUNABLE_BOOLEAN, &gbl_log_clientinfo, EXPERIMENTAL | INTERNAL, NULL, NULL, NULL, NULL);
+
 REGISTER_TUNABLE("client_heartbeat_ms",
                  "Number of milliseconds between client api heartbeats.  "
                  "(Default: 100)",
                  TUNABLE_INTEGER, &gbl_client_heartbeat_ms,
                  EXPERIMENTAL | INTERNAL, NULL, NULL, NULL, NULL);
-
-REGISTER_TUNABLE("debug_sleep_in_cursor_move", "Sleep N ms on each cursor move (testing only).  (Default: 0)",
-                 TUNABLE_INTEGER, &gbl_debug_sleep_in_cursor_move, EXPERIMENTAL | INTERNAL, NULL, NULL, NULL, NULL);
-
-REGISTER_TUNABLE("pagelock_release_interval_ms",
-                 "Minimum interval between page-lock-only releases while a lock waiter persists.  (Default: 100ms)",
-                 TUNABLE_INTEGER, &gbl_pagelock_release_interval_ms, 0, NULL, NULL, NULL, NULL);
-
-REGISTER_TUNABLE("pagelock_release_max_wait_ms",
-                 "How long a lock waiter may stay parked before we fall back to a full lock release (letting a "
-                 "schema change proceed).  0 disables the fallback.  (Default: 60000ms)",
-                 TUNABLE_INTEGER, &gbl_pagelock_release_max_wait_ms, 0, NULL, NULL, NULL, NULL);
-
-REGISTER_TUNABLE("debug_pagelock_release_trace", "Trace page-lock release pacing decisions.  (Default: 0)",
-                 TUNABLE_BOOLEAN, &gbl_debug_pagelock_release_trace, EXPERIMENTAL | INTERNAL, NULL, NULL, NULL, NULL);
-
-REGISTER_TUNABLE("recover_deadlock_sync_dta",
-                 "Sync index/data cursors before lock release in recover_deadlock.  (Default: 1)", TUNABLE_BOOLEAN,
-                 &gbl_recover_deadlock_sync_dta, 0, NULL, NULL, NULL, NULL);
-
-REGISTER_TUNABLE("debug_recover_deadlock_skip_sync_dta",
-                 "Test only: with recover_deadlock_sync_dta on, still release non-SI locks but skip the "
-                 "index/data cursor sync, to reproduce the 'Dta lookup lost the race' bug.  (Default: 0)",
-                 TUNABLE_BOOLEAN, &gbl_debug_recover_deadlock_skip_sync_dta, EXPERIMENTAL | INTERNAL, NULL, NULL, NULL,
-                 NULL);
 
 REGISTER_TUNABLE("rep_release_wait_ms",
                  "Release sql-locks if rep-thd is blocked for this many ms."
@@ -2327,9 +2330,9 @@ REGISTER_TUNABLE("javasp_early_release", "Release javasp-lock before distributed
                  TUNABLE_BOOLEAN, &gbl_javasp_early_release, EXPERIMENTAL | INTERNAL, 
                  NULL, NULL, NULL, NULL);
 
-REGISTER_TUNABLE("debug_add_replication_latency", "Sleep after distributed commit.  (Default: off)",
-                 TUNABLE_BOOLEAN, &gbl_debug_add_replication_latency, EXPERIMENTAL | INTERNAL, 
-                 NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("debug_add_replication_latency",
+                 "Sleep 5 seconds after a commit, before waiting for replicants.  (Default: off)", TUNABLE_BOOLEAN,
+                 &gbl_debug_add_replication_latency, EXPERIMENTAL | INTERNAL, NULL, NULL, NULL, NULL);
 
 REGISTER_TUNABLE("ref_sync_pollms",
                  "Set pollms for ref_sync thread.  "
@@ -2589,7 +2592,7 @@ REGISTER_TUNABLE("authorization_cache_ageout", "Max age of authorization cache (
 REGISTER_TUNABLE("principal_authz_cache_enabled",
                  "Cache IAM authorization decisions by authenticated principal instead of raw identity, "
                  "avoiding repeat IAM authorize calls across sessions for the same principal. Uses "
-                 "authorization_cache_ageout for expiry (Default: off)",
+                 "authorization_cache_ageout for expiry (Default: on)",
                  TUNABLE_BOOLEAN, &gbl_principal_authz_cache_enabled, NOARG, NULL, NULL, NULL, NULL);
 
 REGISTER_TUNABLE("iam_usermetric_verbosity", "IAM user metric verbosity [Default: 0 (off)]", TUNABLE_INTEGER,
@@ -2798,10 +2801,16 @@ REGISTER_TUNABLE("get_peer_fqdn", "When set, use peer's FQDN", TUNABLE_BOOLEAN, 
                  NULL, NULL, NULL);
 
 REGISTER_TUNABLE("rep_verify_peer_hostname",
-                 "Reject an incoming cluster connection unless its source "
-                 "address resolves (forward-confirmed reverse DNS) to the "
-                 "hostname the peer claims in its connect message. Disable "
-                 "only in environments without reliable reverse DNS. "
-                 "(Default: off)",
+                 "Reject an incoming cluster connection unless the hostname "
+                 "the peer claims in its connect message forward-resolves to "
+                 "the connection's source address. Disable only where peer "
+                 "hostnames do not resolve to the addresses they connect "
+                 "from. (Default: off)",
                  TUNABLE_BOOLEAN, &gbl_rep_verify_peer_hostname, 0, NULL, NULL, NULL, NULL);
+
+REGISTER_TUNABLE("rep_verify_peer_hostname_warn",
+                 "Run the rep_verify_peer_hostname check but admit the peer "
+                 "anyway, logging the ones enabling that tunable would turn "
+                 "away. (Default: on)",
+                 TUNABLE_BOOLEAN, &gbl_rep_verify_peer_hostname_warn, 0, NULL, NULL, NULL, NULL);
 #endif /* _DB_TUNABLES_H */

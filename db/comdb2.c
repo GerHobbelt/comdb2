@@ -117,6 +117,7 @@ void berk_memp_sync_alarm_ms(int);
 
 #include "intern_strings.h"
 #include "bb_oscompat.h"
+#include "cluster_allow_list.h"
 #include "comdb2uuid.h"
 #include "debug_switches.h"
 #include "eventlog.h"
@@ -256,7 +257,7 @@ int gbl_authorization_cache_max = 4000;
 int gbl_authentication_cache_ageout = 900;
 int gbl_authorization_cache_ageout = 600;
 int gbl_cache_authz_perms = 1;
-int gbl_principal_authz_cache_enabled = 0;
+int gbl_principal_authz_cache_enabled = 1;
 int gbl_iam_verbosity = 0;
 int gbl_iam_decision_history = 1;
 int gbl_iam_drop_raw_metrics = 0;
@@ -3756,8 +3757,6 @@ static int init(int argc, char **argv)
         print_usage_and_exit(1);
     }
 
-    csc2_allow_bools();
-
     rc = bdb_osql_log_repo_init(&bdberr);
     if (rc) {
         logmsg(LOGMSG_FATAL, "bdb_osql_log_repo_init failed to init log repository "
@@ -4162,18 +4161,9 @@ static int init(int argc, char **argv)
 
     berk_init_rep_lockobj();
 
-    /* disallow bools on test machines.  Prod will continue
-     * to allow them because at least one prod database uses them.
-     * Still alow bools for people who want to copy/test prod dbs
-     * that use them.  Don't allow new databases to have bools. */
-    if ((get_my_mach_class() == CLASS_TEST) && gbl_create_mode) {
-        if (csc2_used_bools()) {
-            logmsg(LOGMSG_FATAL, "bools in schema.  This is now deprecated.\n");
-            logmsg(LOGMSG_FATAL, "Exiting since this is a test machine.\n");
-            exit(1);
-        }
-        csc2_disallow_bools();
-    }
+    /* Seed the cluster allow list with the "cluster nodes" hosts.  The saved
+     * "allow cluster with" directives below then extend it. */
+    cluster_allow_list_init();
 
     /* Now process all the directives we saved up from the lrl file. */
     for (ii = 0; ii < thedb->num_allow_lines; ii++) {
@@ -5204,7 +5194,7 @@ static void iomap_off(void *p)
 
 /* Global cron job scheduler for time-insensitive, lightweight jobs. */
 cron_sched_t *gbl_cron;
-static void *memstat_cron_event(struct cron_event *_, struct errstat *err)
+static void *memstat_cron_event(struct cron_event *event, struct errstat *err)
 {
     int tm;
     void *rc;
@@ -5214,8 +5204,9 @@ static void *memstat_cron_event(struct cron_event *_, struct errstat *err)
 
     if (gbl_memstat_freq > 0) {
         tm = comdb2_time_epoch() + gbl_memstat_freq;
-        rc = cron_add_event(gbl_cron, NULL, tm, (FCRON)memstat_cron_event, NULL,
-                            NULL, NULL, NULL, NULL, err, NULL);
+        /* reschedule on our own scheduler; gbl_cron may not be set yet */
+        rc = cron_add_event(event->schedif->sched, NULL, tm, (FCRON)memstat_cron_event, NULL, NULL, NULL, NULL, NULL,
+                            err, NULL);
 
         if (rc == NULL)
             logmsg(LOGMSG_ERROR, "Failed to schedule next memstat event. "
@@ -5225,7 +5216,7 @@ static void *memstat_cron_event(struct cron_event *_, struct errstat *err)
     return NULL;
 }
 
-static void *memstat_cron_kickoff(struct cron_event *_, struct errstat *err)
+static void *memstat_cron_kickoff(struct cron_event *event, struct errstat *err)
 {
 
     int tm;
@@ -5236,8 +5227,10 @@ static void *memstat_cron_kickoff(struct cron_event *_, struct errstat *err)
             gbl_memstat_freq);
 
     tm = comdb2_time_epoch() + gbl_memstat_freq;
-    rc = cron_add_event(gbl_cron, NULL, tm, (FCRON)memstat_cron_event, NULL,
-                        NULL, NULL, NULL, NULL, err, NULL);
+    /* the kickoff can run before cron_add_event() returns and sets gbl_cron,
+       so use the scheduler this event runs on */
+    rc = cron_add_event(event->schedif->sched, NULL, tm, (FCRON)memstat_cron_event, NULL, NULL, NULL, NULL, NULL, err,
+                        NULL);
     if (rc == NULL)
         logmsg(LOGMSG_ERROR, "Failed to schedule next memstat event. "
                         "rc = %d, errstr = %s\n",
@@ -6408,6 +6401,14 @@ int comdb2_replicated_truncate(void *dbenv, void *inlsn, uint32_t flags)
 
 int gbl_comdb2_reload_schemas = 0;
 
+/* Bumped by every comdb2_reload_schemas, which frees and reopens all tables */
+static int32_t reload_schemas_gen = 0;
+
+int32_t comdb2_reload_schemas_gen(void)
+{
+    return ATOMIC_LOAD32(reload_schemas_gen);
+}
+
 /* This is for online logfile truncation across a schema-change */
 int comdb2_reload_schemas(void *dbenv, void *inlsn)
 {
@@ -6456,6 +6457,11 @@ retry_tran:
             }
         }
     }
+
+    /* Statements that released their table locks (recover_deadlock) check
+     * this when they get them back: their cursors point at the dbtables and
+     * bdb handles freed below. */
+    ATOMIC_ADD32(reload_schemas_gen, 1);
 
     /* Test this incrementally with all schema-change types */
     if ((rc = close_all_dbs_tran(tran)) != 0) {
