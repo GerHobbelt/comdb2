@@ -52,6 +52,8 @@ struct comdb2_metrics_store {
     int64_t lockrequests;
     int64_t lockwaits;
     int64_t lock_wait_time_us;
+    int64_t sorter_rewinds_started;
+    int64_t sorter_rewinds_finished;
     int64_t memory_ulimit;
     int64_t memory_usage;
     int64_t preads;
@@ -169,6 +171,8 @@ struct comdb2_metrics_store {
     int64_t fastsql_sslconn;
     int64_t fastsql_execute_stop;
     int64_t legacy_requests;
+    int64_t blob_cache_shrinks;
+    int64_t blob_cache_shrunk_bytes;
 };
 
 static struct comdb2_metrics_store stats;
@@ -225,6 +229,10 @@ comdb2_metric gbl_metrics[] = {
      NULL},
     {"lockwait_time", "Time spent in lock waits (us)", STATISTIC_INTEGER, STATISTIC_COLLECTION_TYPE_CUMULATIVE,
      &stats.lock_wait_time_us, NULL},
+    {"sorter_rewinds_started", "Sorts that have entered the sorter's blocking rewind step", STATISTIC_INTEGER,
+     STATISTIC_COLLECTION_TYPE_CUMULATIVE, &stats.sorter_rewinds_started, NULL},
+    {"sorter_rewinds_finished", "Sorts that have left it; started minus finished is how many are sorting now",
+     STATISTIC_INTEGER, STATISTIC_COLLECTION_TYPE_CUMULATIVE, &stats.sorter_rewinds_finished, NULL},
     {"memory_ulimit", "Virtual address space ulimit", STATISTIC_INTEGER, STATISTIC_COLLECTION_TYPE_LATEST,
      &stats.memory_ulimit, NULL},
     {"memory_usage", "Address space size", STATISTIC_INTEGER, STATISTIC_COLLECTION_TYPE_LATEST, &stats.memory_usage,
@@ -438,6 +446,10 @@ comdb2_metric gbl_metrics[] = {
      &stats.legacy_requests, NULL},
     {"max_current_connections", "Max current connections for sampled interval", STATISTIC_INTEGER,
      STATISTIC_COLLECTION_TYPE_LATEST, &stats.max_current_connections, NULL},
+    {"blob_cache_shrinks", "Number of times a cursor's cached blob buffer was shrunk", STATISTIC_INTEGER,
+     STATISTIC_COLLECTION_TYPE_CUMULATIVE, &stats.blob_cache_shrinks, NULL},
+    {"blob_cache_shrunk_bytes", "Bytes released by shrinking cursors' cached blob buffers", STATISTIC_INTEGER,
+     STATISTIC_COLLECTION_TYPE_CUMULATIVE, &stats.blob_cache_shrunk_bytes, NULL},
 };
 
 const char *metric_collection_type_string(comdb2_collection_type t) {
@@ -484,6 +496,8 @@ extern int64_t gbl_not_durable_commit_count;
 extern int64_t gbl_incoherent_slow_skips;
 extern int64_t gbl_inmem_repdb_memory;
 extern int64_t gbl_physrep_metadb_sql_count;
+extern int64_t gbl_blob_cache_shrinks;
+extern int64_t gbl_blob_cache_shrunk_bytes;
 extern int gbl_physrep_no_viable_source;
 extern int64_t gbl_forwarded_block_reqs;
 extern int64_t gbl_rep_logbytes;
@@ -637,6 +651,8 @@ int refresh_metrics(void)
         return 1;
 
     stats.commits = n_commits;
+    stats.blob_cache_shrinks = gbl_blob_cache_shrinks;
+    stats.blob_cache_shrunk_bytes = gbl_blob_cache_shrunk_bytes;
     stats.fstraps = n_fstrap;
     stats.nonsql = n_fstrap                  /* legacy protocol over socketrequest */
                    + n_qtrap                 /* legacy protocol */
@@ -670,6 +686,17 @@ int refresh_metrics(void)
     stats.preads = pstats->n_preads;
     stats.pwrites = pstats->n_pwrites;
     stats.lock_wait_time_us = pstats->lock_wait_time_us;
+
+    /* Lets a concurrent session act exactly when a sort's blocking window opens,
+       instead of guessing at it with a sleep. */
+    {
+        extern uint64_t gbl_sorter_rewinds_started, gbl_sorter_rewinds_finished;
+        /* Read finished first: it only ever trails started, so sampling it
+           earlier keeps started-minus-finished from going briefly negative when
+           a sort completes between the two reads. */
+        stats.sorter_rewinds_finished = ATOMIC_LOAD64(gbl_sorter_rewinds_finished);
+        stats.sorter_rewinds_started = ATOMIC_LOAD64(gbl_sorter_rewinds_started);
+    }
 
     /* connections stats */
     stats.connections = net_get_num_accepts(thedb->handle_sibling);

@@ -3429,10 +3429,75 @@ int gbl_pagelock_release_interval_ms = 100;
    forever -- a long scan can then starve a schema change indefinitely). */
 int gbl_pagelock_release_max_wait_ms = 60000;
 int gbl_debug_sleep_in_cursor_move = 0;           /* ms to sleep on each cursor move (testing only) */
+
+/* log the wall time spent in sqlite3VdbeSorterRewind (testing only).  Query wall
+   time cannot stand in for it: with ORDER BY no row is returned until the sort
+   completes, so end-to-end timings confound the sort with lost pipelining. */
+int gbl_debug_trace_sorter_rewind = 0;
+
+/* Published so a session can tell, from SQL, when a sort is inside its blocking
+   window: comdb2_metrics' sorter_rewinds_started minus sorter_rewinds_finished
+   is how many sorts are in that window right now. */
+uint64_t gbl_sorter_rewinds_started = 0;
+uint64_t gbl_sorter_rewinds_finished = 0;
+
+/* Comparisons between waiter checks inside the sorter's merge loop, counted
+   across the whole sort rather than per merge; 0 disables. */
+int gbl_sort_release_check_interval = 1024;
+/* Minimum gap between waiter probes made from inside a sort.  The probe takes a
+   locker-partition lock, so it is not free; the clock read that skips it is. */
+int gbl_sort_release_probe_interval_us = 1000;
+
 int gbl_recover_deadlock_sync_dta = 1;            /* sync index/data cursors before lock release */
 int gbl_debug_recover_deadlock_skip_sync_dta = 0; /* test only: release but skip the
                                                      dta sync, to reproduce the
                                                      "Dta lookup lost the race" bug */
+
+/* Shrink policy for the per-cursor blob cache (rd_blob_buffers).  A slot is
+   shrunk only when it is more than ratio times the new row AND more than ratio
+   times the floor, and then only down to the floor (or the row, if larger).
+   The floor gate is what keeps us from reallocating to save a few hundred KB;
+   shrinking to the floor rather than to the row keeps every row up to the
+   floor from forcing a regrow straight after.  ratio <= 0 never shrinks;
+   floor 0 restores the old behaviour (shrink to the row on ratio alone).
+   gbl_blob_cache_shrink turns shrinking off outright: slots then only grow. */
+int gbl_blob_cache_shrink = 1;
+int gbl_blob_cache_shrink_ratio = 4;
+int gbl_blob_cache_shrink_floor_kb = 1024;
+
+/* Capacity to give a blob cache slot that currently holds `capacity` bytes and
+   must now hold `length`, or -1 to keep the buffer as it is. */
+static int rd_blob_new_capacity(int capacity, int length)
+{
+    if (capacity < length)
+        return length; /* grow to fit */
+    if (!gbl_blob_cache_shrink)
+        return -1;
+
+    int64_t ratio = gbl_blob_cache_shrink_ratio;
+    int64_t floor_bytes = gbl_blob_cache_shrink_floor_kb > 0 ? (int64_t)gbl_blob_cache_shrink_floor_kb * 1024 : 0;
+
+    if (ratio <= 0)
+        return -1;
+    /* int64: ratio * length overflows int for blobs past 512MB at ratio 4 */
+    if (capacity <= ratio * length || capacity <= ratio * floor_bytes)
+        return -1;
+    /* capacity > ratio * floor_bytes, so floor_bytes fits in an int */
+    return length > floor_bytes ? length : (int)floor_bytes;
+}
+
+/* comdb2_metrics blob_cache_shrinks / blob_cache_shrunk_bytes.  Touched only
+   when a slot actually shrinks, never on the per-row path. */
+int64_t gbl_blob_cache_shrinks;
+int64_t gbl_blob_cache_shrunk_bytes;
+
+static inline void rd_blob_count_shrink(int oldcap, int newcap)
+{
+    if (newcap < oldcap) {
+        __sync_fetch_and_add(&gbl_blob_cache_shrinks, 1);
+        __sync_fetch_and_add(&gbl_blob_cache_shrunk_bytes, (int64_t)(oldcap - newcap));
+    }
+}
 
 /*
  * Capture this data cursor's out-of-line blobs for the row it is now sitting
@@ -3552,16 +3617,18 @@ static void sync_capture_blobs(BtCursor *dta, int rrn, unsigned long long genid)
         /* Grow to fit, and shrink back only when badly oversized (a single
            outlier row shouldn't pin a large buffer for the rest of a long
            scan) -- not on every smaller row, which would just trade the
-           original waste for realloc churn. */
-        if (blob->capacity < length || blob->capacity > 4 * length) {
-            char *newz = realloc(blob->z, length);
+           original waste for realloc churn.  See rd_blob_new_capacity(). */
+        int newcap = rd_blob_new_capacity(blob->capacity, length);
+        if (newcap >= 0) {
+            char *newz = realloc(blob->z, newcap);
             /* realloc(z, 0) frees z and returns NULL: that is the shrink we
                asked for, not a failure -- store the NULL/0 below, or the
                slot keeps a freed pointer that close will free again */
-            if (length > 0 && !newz)
+            if (newcap > 0 && !newz)
                 continue;
+            rd_blob_count_shrink(blob->capacity, newcap);
             blob->z = newz;
-            blob->capacity = length;
+            blob->capacity = newcap;
         }
         if (length)
             memcpy(blob->z, blobs.blobptrs[i], length);
@@ -3694,6 +3761,87 @@ void sync_index_data_cursors(struct sql_thread *thd)
 
 done:
     Pthread_mutex_unlock(&thd->lk);
+}
+
+/* Called when one of the sorter's blocking windows opens: each list sort (the
+   in-memory sort at rewind, and every spill to a PMA), and each merge step once
+   the sort has spilled.  Leaves sort_probe_last_us alone; windows can be as
+   short as one merge step, and resetting it per window would defeat the rate
+   limit. */
+void comdb2_sort_release_begin(void)
+{
+    struct sql_thread *thd = pthread_getspecific(query_info_key);
+    if (!thd || !thd->clnt)
+        return;
+    thd->clnt->sort_pagelocks_released = 0;
+}
+
+/* Called from inside the sorter's comparison loops, every
+   gbl_sort_release_check_interval comparisons.
+
+   A sort is a single VDBE instruction, so while it runs nothing else can
+   release this session's page locks: cursor_move_postop needs a cursor move,
+   and sql_tick's only call sites are cursor moves.  A writer that wants a page
+   we are still holding therefore waits out the entire sort -- measured at 29.5s
+   on a 1M-row sort, with the writer blocked for all of it.
+
+   Checking from inside the loop rather than once before it matters twice over.
+   The waiter we care about usually arrives *during* the sort, so a probe taken
+   beforehand would not see it; and a sort nested in a loop (a correlated
+   subquery re-runs it per outer row) must not pay a release per iteration when
+   nobody is waiting.
+
+   Releasing here is safe: the sorter walks its own records and touches no
+   btree.  At rewind the read phase is already over.  A spill made during
+   OP_SorterInsert comes mid-scan, but between two rows, with the scan's
+   cursors at rest -- the state cursor_move_postop releases from anyway. */
+void comdb2_sort_release_check(void)
+{
+    struct sql_thread *thd = pthread_getspecific(query_info_key);
+    if (!thd) /* e.g. a sorter worker thread, which has no sql_thread */
+        return;
+    struct sqlclntstate *clnt = thd->clnt;
+    if (!clnt || !clnt->dbtran.cursor_tran)
+        return;
+    if (clnt->sort_pagelocks_released)
+        return;
+
+    /* Mirrors cursor_move_postop: waiter checking has to be enabled at all,
+       SNAPISOL repositioning after a release is not handled, SERIAL uses the
+       historical full-release path, and a wanted global write lock needs
+       everything dropped rather than a narrow release. */
+    extern int gbl_locks_check_waiters;
+    if (!gbl_locks_check_waiters)
+        return;
+    if (clnt->dbtran.mode == TRANLEVEL_SNAPISOL || clnt->dbtran.mode == TRANLEVEL_SERIAL)
+        return;
+    if (!clnt->recover_deadlock_sync_dta)
+        return;
+    if (bdb_lock_desired(thedb->bdb_env))
+        return;
+
+    /* Rate-limit the probe itself: it takes a locker-partition lock, while the
+       clock read that skips it is ~14ns. */
+    if (gbl_sort_release_probe_interval_us > 0) {
+        int64_t now = comdb2_time_epochus();
+        if (clnt->sort_probe_last_us && (now - clnt->sort_probe_last_us) < gbl_sort_release_probe_interval_us)
+            return;
+        clnt->sort_probe_last_us = now;
+    }
+
+    if (!bdb_curtran_has_waiters(thedb->bdb_env, clnt->dbtran.cursor_tran))
+        return;
+
+    /* Page locks only, so the curtran and our table read locks survive and a
+       schema change still cannot run inside the window.  Any failure is recorded
+       on the clnt by recover_deadlock and surfaced by the existing
+       check_recover_deadlock() callers; this call site returns into a list merge
+       that has no error path of its own.  So the query does not fail here: the
+       sort runs to completion first, and the error is returned at the next
+       cursor operation after it. */
+    release_pagelocks(RLOCKS_REASON_SORT);
+    release_locks_on_si_lockwait_cnt++;
+    clnt->sort_pagelocks_released = 1;
 }
 
 /* Release pagelocks if the replicant is waiting on this sql thread */
@@ -7459,15 +7607,17 @@ static int fetch_blob_into_sqlite_mem(BtCursor *pCur, struct schema *sc,
     int length = blobs.bloblens[0];
     /* Grow to fit, and shrink back only when badly oversized -- see
        sync_capture_blobs(), which manages this same cache and shares the
-       policy. */
-    if (blob->capacity < length || blob->capacity > 4 * length) {
-        char *newz = realloc(blob->z, length);
+       policy through rd_blob_new_capacity(). */
+    int newcap = rd_blob_new_capacity(blob->capacity, length);
+    if (newcap >= 0) {
+        char *newz = realloc(blob->z, newcap);
         /* realloc(z, 0) frees z and returns NULL -- see sync_capture_blobs() */
-        if (length > 0 && !newz)
+        if (newcap > 0 && !newz)
             return 0; /* m->z is already set from the live fetch above; the
                          cache update is best-effort, leave it as it was */
+        rd_blob_count_shrink(blob->capacity, newcap);
         blob->z = newz;
-        blob->capacity = length;
+        blob->capacity = newcap;
     }
     blob->n = m->n;
     blob->length = length;
