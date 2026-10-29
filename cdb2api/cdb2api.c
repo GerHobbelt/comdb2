@@ -5653,6 +5653,42 @@ static void parse_dbresponse(CDB2DBINFORESPONSE *dbinfo_response, char valid_hos
         *s_mode = PEER_SSL_ALLOW;
 }
 
+/* "set transaction chunk N" applies to the next transaction only;
+ * "set transaction chunk throttle ..." is a connection property. */
+static int is_chunk_set_command(const char *set_command)
+{
+    const char *p = &set_command[sizeof("SET") - 1];
+
+    cdb2_skipws(p);
+    if (strncasecmp(p, "transaction", 11) != 0)
+        return 0;
+    p += sizeof("TRANSACTION");
+    cdb2_skipws(p);
+    if (strncasecmp(p, "chunk", 5) != 0)
+        return 0;
+    p += sizeof("CHUNK");
+    cdb2_skipws(p);
+    return strncasecmp(p, "throttle", 8) != 0;
+}
+
+/* The server ends chunk mode with the transaction. Drop the chunk set so a
+ * new connection doesn't replay it and re-enable chunk mode there. */
+static void remove_chunk_set_commands(cdb2_hndl_tp *hndl)
+{
+    int i = 0;
+    while (i < hndl->num_set_commands) {
+        if (!is_chunk_set_command(hndl->commands[i])) {
+            ++i;
+            continue;
+        }
+        free(hndl->commands[i]);
+        memmove(&hndl->commands[i], &hndl->commands[i + 1], sizeof(char *) * (hndl->num_set_commands - i - 1));
+        hndl->num_set_commands--;
+        if (i < hndl->num_set_commands_sent)
+            hndl->num_set_commands_sent--;
+    }
+}
+
 static void process_set_local(cdb2_hndl_tp *hndl, const char *set_command)
 {
     const char *p = &set_command[sizeof("SET") - 1];
@@ -5679,18 +5715,9 @@ static void process_set_local(cdb2_hndl_tp *hndl, const char *set_command)
         return;
     }
 
-    if (strncasecmp(p, "transaction", 11) == 0) {
-        p += sizeof("TRANSACTION");
-        cdb2_skipws(p);
-        // only set is chunk to true, don't set to false here
-        if (strncasecmp(p, "chunk", 5) == 0) {
-            p += sizeof("CHUNK");
-            cdb2_skipws(p);
-            if (strncasecmp(p, "throttle", 8) != 0)
-                hndl->is_chunk = CHUNK_IN_PROGRESS;
-        }
-        return;
-    }
+    // only set is chunk to true, don't set to false here
+    if (is_chunk_set_command(set_command))
+        hndl->is_chunk = CHUNK_IN_PROGRESS;
 }
 
 /*
@@ -6349,8 +6376,13 @@ after_delay:
           send error - do not retry, surface it to the client. errstr was
           already set by cdb2_send_query. Only reachable when
           comdb2_feature:fail_on_identity_failure is on. */
-        if (cdb2_fail_on_identity_failure && rc == CDB2ERR_ACCESS)
-            return rc;
+        if (cdb2_fail_on_identity_failure && rc == CDB2ERR_ACCESS) {
+            if (hndl->in_trans && !is_commit) {
+                hndl->error_in_trans = rc;
+                hndl->client_side_error = 1;
+            }
+            PRINT_AND_RETURN(rc);
+        }
         sprintf(hndl->errstr, "%s: Can't send query to the db", __func__);
         newsql_disconnect(hndl, hndl->sb, __LINE__);
         hndl->retry_all = 1;
@@ -6856,6 +6888,7 @@ int cdb2_run_statement_typed(cdb2_hndl_tp *hndl, const char *sql, int ntypes, co
     if (hndl->is_chunk == CHUNK_COMPLETE) {
         // this isn't a chunk statement anymore
         hndl->is_chunk = CHUNK_NO;
+        remove_chunk_set_commands(hndl);
     }
 
     hndl->is_set = 0;
