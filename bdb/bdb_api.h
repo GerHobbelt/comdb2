@@ -2054,6 +2054,7 @@ int bdb_flush_up_to_lsn(bdb_state_type *bdb_state, unsigned file,
 int bdb_set_parallel_recovery_threads(bdb_state_type *bdb_state, int nthreads);
 unsigned long long bdb_get_commit_genid(bdb_state_type *bdb_state, void *plsn);
 void bdb_set_commit_lsn_gen(bdb_state_type *bdb_state, const void *lsn, uint32_t gen);
+void bdb_truncate_commit_lsn(bdb_state_type *bdb_state, const void *trunclsn);
 unsigned long long prev_genid(bdb_state_type *bdb_state, unsigned long long genid);
 unsigned long long bdb_get_commit_genid_generation(bdb_state_type *bdb_state,
                                                    void *plsn,
@@ -2134,6 +2135,9 @@ void bdb_replace_handle(bdb_state_type *parent, int ix, bdb_state_type *handle);
 int bdb_get_lock_counters(bdb_state_type *bdb_state, int64_t *deadlocks,
                           int64_t *deadlock_locks, int64_t *waits,
                           int64_t *requests);
+
+struct lock_role_stats;
+void bdb_get_lock_role_counters(struct lock_role_stats *out);
 
 int bdb_get_bpool_counters(bdb_state_type *bdb_state, int64_t *bpool_hits, int64_t *bpool_misses, int64_t *bpool_lhits,
                            int64_t *bpool_lmisses, int64_t *page_reads, int64_t *page_writes, int64_t *rw_evicts);
