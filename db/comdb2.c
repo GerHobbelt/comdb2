@@ -503,6 +503,7 @@ int gbl_osql_verify_ext_chk = 1;
 int gbl_test_badwrite_intvl = 0;
 int gbl_test_blob_race = 0;
 int gbl_test_trigger_deadlock = 0;
+int gbl_test_file_version_deadlock = 0;
 int gbl_skip_ratio_trace = 0;
 
 int gbl_throttle_sql_overload_dump_sec = 5;
@@ -3740,8 +3741,8 @@ static int archive_file(const char *fname, const char *savdir) {
  */
 static int does_file_have_db_extension(const char *fname) {
     const char * extension;
-    char * pos;
-    char * ext;
+    const char *pos;
+    const char *ext;
     int cmp;
 
     ext = strrchr(fname, '.');
