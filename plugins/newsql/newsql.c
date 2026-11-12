@@ -1653,7 +1653,7 @@ int handle_set_querylimits(char *sqlstr, struct sqlclntstate *clnt)
     double cost;
     char *endp;
 
-    sqlstr += 11;
+    sqlstr += 10;
     sqlstr = skipws(sqlstr);
 
     if (strncasecmp(sqlstr, "warn", 4) == 0) {
@@ -1906,9 +1906,7 @@ int process_set_commands(struct sqlclntstate *clnt, CDB2SQLQUERY *sql_query)
                 sqlstr += 8;
                 sqlstr = skipws(sqlstr);
                 if (!sqlite3IsCorrectlyQuoted(sqlstr)) {
-                    snprintf(err, sizeof(err),
-                             "set user: '%s' is an incorrectly quoted string",
-                             sqlstr);
+                    snprintf(err, sizeof(err), "set password: incorrectly quoted string");
                     rc = ii + 1;
                 } else {
                     sqlite3Dequote(sqlstr);
@@ -1948,7 +1946,10 @@ int process_set_commands(struct sqlclntstate *clnt, CDB2SQLQUERY *sql_query)
                 sqlstr = skipws(sqlstr);
                 int ver = strtol(sqlstr, &endp, 10);
                 if (*sqlstr == '\'' || *sqlstr == '"') { // looks like a str
-                    if (strlen(sqlstr) < MAX_SPVERSION_LEN) {
+                    if (!sqlite3IsCorrectlyQuoted(sqlstr)) {
+                        snprintf(err, sizeof(err), "set spversion: '%s' is an incorrectly quoted string", sqlstr);
+                        rc = ii + 1;
+                    } else if (strlen(sqlstr) < MAX_SPVERSION_LEN) {
                         clnt->spversion.version_str = strdup(sqlstr);
                         sqlite3Dequote(clnt->spversion.version_str);
                     } else {
@@ -2280,7 +2281,7 @@ int process_set_commands(struct sqlclntstate *clnt, CDB2SQLQUERY *sql_query)
                     clnt->return_long_column_names = 1;
                 }
             } else if (strncasecmp(sqlstr, "multiline", 9) == 0) {
-                sqlstr += 10;
+                sqlstr += 9;
                 sqlstr = skipws(sqlstr);
                 if (strncasecmp(sqlstr, "off", 3) == 0) {
                     clnt->multiline = 0;
