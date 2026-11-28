@@ -76,8 +76,9 @@
 #define FDB_VER_WR_CDB2API 8
 #define FDB_VER_2PC_CDB2API 9
 #define FDB_VER_PUSH_SRCDB 10
+#define FDB_VER_2PC_DDL 11
 
-#define FDB_VER FDB_VER_PUSH_SRCDB
+#define FDB_VER FDB_VER_2PC_DDL
 
 extern int gbl_fdb_default_ver;
 
@@ -303,6 +304,16 @@ char *fdb_trans_id(fdb_tran_t *trans);
 
 char *fdb_get_alias(const char **p_tablename);
 void fdb_stat_alias(void);
+
+/**
+ * Check remote access control (SET REMOTE) for a table accessed by a
+ * statement pushed to a remote db; "how" is a mask of fdb_access_type
+ * Returns -1 and sets "err" if access control enabled and access denied
+ *         0 otherwise
+ *
+ */
+int fdb_push_access_check(struct sqlclntstate *clnt, const char *dbname, const char *tblname, int how, char *err,
+                          int errlen);
 
 /**
  * Check if master table access if local or remote
